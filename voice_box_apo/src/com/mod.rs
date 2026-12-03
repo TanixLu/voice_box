@@ -43,7 +43,7 @@ use crate::{
         },
         session::ProcessingCell,
     },
-    config::{ConfigWatcher, RtConfig},
+    config::{ConfigWatcher, SharedConfig},
     etw::{self, apo_log},
     memory::LockedPages,
 };
@@ -67,7 +67,7 @@ struct InterfaceHeader<V> {
 struct ApoCom {
     // Drop control's page leases before the allocations whose pages they cover.
     control: Mutex<ControlState>,
-    config: Arc<RtConfig>,
+    config: Arc<SharedConfig>,
     processing: ProcessingCell,
     inner_unknown: InterfaceHeader<IUnknown_Vtbl>,
     apo: InterfaceHeader<IAudioProcessingObject_Vtbl>,
@@ -84,7 +84,7 @@ struct ApoCom {
 /// Non-RT state serialized with session preparation. Queries may wait for model
 /// construction, page locking and injection startup; the RT path never uses it.
 struct ControlState {
-    // This lease also covers the APO and RtConfig allocations.
+    // This lease also covers the inline processing session.
     resident_pages: Option<LockedPages>,
     config_watcher: Option<ConfigWatcher>,
     soundboard_name: Option<String>,
@@ -96,6 +96,7 @@ struct ControlState {
     // sample rate comes from the most recent successful lock. Unlock preserves both.
     input_channels: u32,
     sample_rate: Option<f64>,
+    locked_latency_hns: i64,
 }
 
 impl ApoCom {
@@ -340,8 +341,9 @@ fn create_apo(outer: *mut c_void) -> Result<*mut ApoCom, HRESULT> {
                 supports_effects: true,
                 input_channels: 0,
                 sample_rate: None,
+                locked_latency_hns: 0,
             }),
-            config: Arc::new(RtConfig::default()),
+            config: Arc::new(SharedConfig::default()),
             processing: ProcessingCell::new(),
             inner_unknown: InterfaceHeader {
                 vtable: &INNER_UNKNOWN,

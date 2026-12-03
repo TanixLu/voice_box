@@ -14,26 +14,118 @@ use windows::{
 /// Under HKEY_LOCAL_MACHINE, which the audio engine's service account can read and watch.
 pub const APO_CONFIG_KEY: &str = r"SOFTWARE\VoiceBox";
 const APO_CONFIG_VALUE: &str = "ApoConfig";
+pub const MAX_EFFECT_CARDS: usize = 32;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ApoConfig {
-    pub noise_reduction_db: NoiseReductionDb,
-    pub gain_db: GainDb,
-    pub playback_include_microphone_audio: bool,
+    pub effects: Vec<EffectCard>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessingChange {
+    Unchanged,
+    UpdateParameters,
+    Rebuild,
 }
 
 impl Default for ApoConfig {
     fn default() -> Self {
         Self {
-            noise_reduction_db: NoiseReductionDb::new(0),
-            gain_db: GainDb::new(0),
-            playback_include_microphone_audio: true,
+            effects: vec![
+                EffectCard {
+                    enabled: false,
+                    effect: Effect::Denoise {
+                        strength: NoiseReductionDb::new(24),
+                    },
+                },
+                EffectCard {
+                    enabled: true,
+                    effect: Effect::Gain { db: GainDb::new(0) },
+                },
+                EffectCard {
+                    enabled: true,
+                    effect: Effect::SoundMix {
+                        mute_microphone: false,
+                    },
+                },
+            ],
         }
     }
 }
 
 impl ApoConfig {
+    pub fn denoising_enabled(&self) -> bool {
+        self.enabled_effects()
+            .any(|effect| matches!(effect, Effect::Denoise { .. }))
+    }
+
+    pub fn enabled_effects(&self) -> impl Iterator<Item = Effect> + '_ {
+        self.effects
+            .iter()
+            .filter(|card| card.enabled)
+            .map(|card| card.effect)
+    }
+
+    /// Runtime modules are matched by their position in the enabled chain.
+    pub fn processing_change(&self, target: &Self) -> ProcessingChange {
+        let mut old = self.enabled_effects();
+        let mut new = target.enabled_effects();
+        let mut change = ProcessingChange::Unchanged;
+        loop {
+            match (old.next(), new.next()) {
+                (Some(old), Some(new)) if old == new => {}
+                (Some(old), Some(new)) if old.can_update_in_place(new) => {
+                    change = ProcessingChange::UpdateParameters;
+                }
+                (None, None) => return change,
+                _ => return ProcessingChange::Rebuild,
+            }
+        }
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.effects.len() <= MAX_EFFECT_CARDS, "too many DSP cards");
+        let mut denoise_seen = false;
+        let mut sound_mix_seen = false;
+        for card in &self.effects {
+            match card.effect {
+                Effect::Denoise { .. } => {
+                    anyhow::ensure!(!denoise_seen, "duplicate denoiser");
+                    denoise_seen = true;
+                }
+                Effect::SoundMix { .. } => {
+                    anyhow::ensure!(!sound_mix_seen, "duplicate sound mix");
+                    sound_mix_seen = true;
+                }
+                Effect::Eq {
+                    frequency_hz,
+                    gain_db,
+                    q_hundredths,
+                    ..
+                } => {
+                    anyhow::ensure!(
+                        (20..=20_000).contains(&frequency_hz)
+                            && (-24..=24).contains(&gain_db)
+                            && (25..=1000).contains(&q_hundredths),
+                        "invalid EQ parameters"
+                    );
+                }
+                Effect::Limiter {
+                    ceiling_db,
+                    release_ms,
+                } => {
+                    anyhow::ensure!(
+                        (-30..=0).contains(&ceiling_db) && (10..=500).contains(&release_ms),
+                        "invalid limiter parameters"
+                    );
+                }
+                Effect::Gain { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
     /// The saved configuration, or the defaults when none has been saved.
     pub fn load() -> anyhow::Result<Self> {
         let (key, value) = (
@@ -60,10 +152,13 @@ impl ApoConfig {
         let mut text = vec![0_u16; bytes as usize / 2];
         query(Some(text.as_mut_ptr().cast()), &mut bytes).ok()?;
         let text = String::from_utf16(&text[..bytes as usize / 2])?;
-        Ok(serde_json::from_str(text.trim_end_matches('\0'))?)
+        let config: Self = serde_json::from_str(text.trim_end_matches('\0'))?;
+        config.validate()?;
+        Ok(config)
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
+        self.validate()?;
         let text: Vec<u16> = serde_json::to_string(self)?
             .encode_utf16()
             .chain([0])
@@ -84,6 +179,56 @@ impl ApoConfig {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectCard {
+    pub enabled: bool,
+    pub effect: Effect,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Effect {
+    Gain {
+        db: GainDb,
+    },
+    Denoise {
+        strength: NoiseReductionDb,
+    },
+    Eq {
+        mode: EqMode,
+        frequency_hz: u16,
+        gain_db: i8,
+        q_hundredths: u16,
+    },
+    SoundMix {
+        mute_microphone: bool,
+    },
+    Limiter {
+        ceiling_db: i8,
+        release_ms: u16,
+    },
+}
+
+impl Effect {
+    fn can_update_in_place(self, target: Self) -> bool {
+        match (self, target) {
+            (Self::Gain { .. }, Self::Gain { .. })
+            | (Self::Denoise { .. }, Self::Denoise { .. })
+            | (Self::SoundMix { .. }, Self::SoundMix { .. })
+            | (Self::Limiter { .. }, Self::Limiter { .. }) => true,
+            (Self::Eq { mode: old, .. }, Self::Eq { mode: new, .. }) => old == new,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EqMode {
+    Bell,
+    HighPass,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "u8", into = "u8")]
 pub struct NoiseReductionDb(u8);
 
@@ -100,18 +245,15 @@ impl From<NoiseReductionDb> for u8 {
 }
 
 impl NoiseReductionDb {
+    pub const MIN_VALUE: u8 = 1;
     pub const MAX_VALUE: u8 = 100;
 
     pub fn new(value: u8) -> Self {
-        Self(value.min(Self::MAX_VALUE))
+        Self(value.clamp(Self::MIN_VALUE, Self::MAX_VALUE))
     }
 
     pub fn as_u8(self) -> u8 {
         self.0
-    }
-
-    pub fn is_enabled(self) -> bool {
-        self.0 != 0
     }
 }
 

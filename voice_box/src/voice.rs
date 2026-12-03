@@ -7,14 +7,17 @@ use std::{
 };
 
 use voice_box_shared::{
-    apo_config::ApoConfig,
-    dsp::{AudioProcessor, SampleFormat},
+    apo_config::{ApoConfig, ProcessingChange},
+    dsp::{
+        AudioProcessor, MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_SAMPLE_RATE, ParameterTargets,
+        ProcessingChain, SampleFormat,
+    },
 };
 
 use crate::{
     audio::{Recording, microphone, playback},
     embedded,
-    i18n::{Text, UserContext},
+    i18n::Text,
     task::{Task, Wake},
 };
 
@@ -164,29 +167,58 @@ impl VoicePreview {
 }
 
 /// Endlessly fills buffers with the recording run through the APO's processing
-/// chain, which, like the APO, ramps to the current config at each buffer.
+/// chain. This app worker may prepare and reclaim chains directly.
 fn process_loop<'a>(
     recording: &'a Recording,
     config: &'a Mutex<ApoConfig>,
 ) -> anyhow::Result<impl FnMut(&mut [f32]) -> usize + 'a> {
+    let channels = usize::from(recording.channels);
+    let sample_rate = f64::from(recording.sample_rate);
+    anyhow::ensure!(
+        (1..=MAX_CHANNELS).contains(&channels)
+            && (MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&sample_rate),
+        Text::ProcessPreviewFailed
+    );
+    let prepare = move |target: &ApoConfig| {
+        Box::new(ProcessingChain::new(
+            sample_rate,
+            channels,
+            embedded::denoiser_model(),
+            target,
+        ))
+    };
+    let mut submitted = lock(config).clone();
     let mut processor = AudioProcessor::new(
         SampleFormat::Float32,
-        recording.channels.into(),
-        recording.sample_rate.into(),
-        true,
-        embedded::denoiser_model(),
-        &lock(config),
-    )
-    .user_context(Text::ProcessPreviewFailed)?;
+        channels,
+        sample_rate,
+        Some(prepare(&submitted)),
+    );
     let mut source = recording.samples.iter().copied().cycle();
     Ok(move |buffer: &mut [f32]| {
         buffer.fill_with(|| source.next().unwrap_or_default());
-        let config = lock(config).clone();
+        if !processor.is_switching() {
+            let target = {
+                let target = lock(config);
+                (*target != submitted).then(|| target.clone())
+            };
+            if let Some(target) = target {
+                match submitted.processing_change(&target) {
+                    ProcessingChange::Unchanged => {}
+                    ProcessingChange::UpdateParameters => {
+                        processor.set_targets(&ParameterTargets::new(&target));
+                    }
+                    ProcessingChange::Rebuild => processor.begin_switch(prepare(&target)),
+                }
+                submitted = target;
+            }
+        }
         // The float buffer is initialized and exclusively borrowed for this call.
         let bytes = unsafe {
             slice::from_raw_parts_mut(buffer.as_mut_ptr().cast::<u8>(), size_of_val(buffer))
         };
-        processor.process_with_config(bytes, &config, None);
+        processor.process(bytes, None);
+        drop(processor.take_retired());
         buffer.len()
     })
 }

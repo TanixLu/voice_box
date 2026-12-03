@@ -1,10 +1,14 @@
-use voice_box_shared::apo_config::{ApoConfig, GainDb, NoiseReductionDb};
+use std::mem;
+
+use voice_box_shared::apo_config::{
+    ApoConfig, Effect, EffectCard, EqMode, GainDb, MAX_EFFECT_CARDS, NoiseReductionDb,
+};
 
 use crate::{
     devices::Microphone,
     gui::{
         Busy,
-        widgets::{hint, trailing_button, warning},
+        widgets::{ButtonIcon, ICON_BUTTON_SIZE, hint, icon_button, trailing_button, warning},
     },
     i18n::{Details, Message, Text},
     task::{self, Task, Wake},
@@ -26,6 +30,9 @@ pub struct VoicePanel {
     wake: Wake,
     config: ApoConfig,
     saved: ApoConfig,
+    undone: Option<ApoConfig>,
+    pending_delete: Option<usize>,
+    editing_effect: Option<usize>,
     save: Option<Task<ApoConfig>>,
     save_error: Message,
     preview: VoicePreview,
@@ -38,7 +45,10 @@ impl VoicePanel {
             preview: VoicePreview::new(wake.clone()),
             wake,
             saved: config.clone(),
+            undone: None,
             config,
+            pending_delete: None,
+            editing_effect: None,
             save: None,
             save_error: Message::default(),
             preview_error: Message::default(),
@@ -95,118 +105,12 @@ impl VoicePanel {
     pub fn config_ui(&mut self, ui: &mut egui::Ui) -> Option<Command> {
         let mut command = None;
         let defaults = ApoConfig::default();
-        let busy = self.save.is_some();
-        ui.strong(Text::VoiceConfig.text());
-        ui.add_enabled_ui(!busy, |ui| {
-            let mut reduction_db = self.config.noise_reduction_db.as_u8();
-            let mut reduction_changed = false;
-            ui.horizontal(|ui| {
-                ui.label(Text::NoiseReduction.text());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    reduction_changed = ui
-                        .add(
-                            egui::DragValue::new(&mut reduction_db)
-                                .range(0..=NoiseReductionDb::MAX_VALUE)
-                                .speed(1.0)
-                                .fixed_decimals(0)
-                                .custom_formatter(|value, _| {
-                                    if value == 0.0 {
-                                        Text::DenoisingDisabled.text().into()
-                                    } else {
-                                        format!("{value:.0} dB")
-                                    }
-                                })
-                                .custom_parser(|text| {
-                                    if Text::DenoisingDisabled.matches_input(text) {
-                                        Some(0.0)
-                                    } else {
-                                        text.trim().trim_end_matches("dB").trim().parse().ok()
-                                    }
-                                }),
-                        )
-                        .changed();
-                });
-            });
-            ui.scope(|ui| {
-                ui.spacing_mut().slider_width = ui.available_width();
-                reduction_changed |= ui
-                    .add(
-                        egui::Slider::new(&mut reduction_db, 0..=NoiseReductionDb::MAX_VALUE)
-                            .step_by(1.0)
-                            .show_value(false),
-                    )
-                    .changed();
-            });
-            if reduction_changed {
-                self.config.noise_reduction_db = NoiseReductionDb::new(reduction_db);
-            }
-            const MIN_DB: f64 = GainDb::MIN_VALUE as f64;
-            const MAX_DB: f64 = GainDb::MAX_VALUE as f64;
-            let mut gain_db = self.config.gain_db.as_i8();
-            let mut changed = false;
-            ui.horizontal(|ui| {
-                ui.label(Text::VolumeAdjustment.text());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    changed |= ui
-                        .add(
-                            egui::DragValue::new(&mut gain_db)
-                                .range(MIN_DB..=MAX_DB)
-                                .speed(1.0)
-                                .fixed_decimals(0)
-                                .custom_formatter(|value, _| {
-                                    if value <= MIN_DB {
-                                        Text::Mute.text().into()
-                                    } else if value == 0.0 {
-                                        Text::OriginalVolume.text().into()
-                                    } else if value > 0.0 {
-                                        format!("+{value:.0} dB")
-                                    } else {
-                                        format!("{value:.0} dB")
-                                    }
-                                })
-                                .custom_parser(|text| {
-                                    if Text::Mute.matches_input(text) {
-                                        Some(MIN_DB)
-                                    } else if Text::OriginalVolume.matches_input(text) {
-                                        Some(0.0)
-                                    } else {
-                                        text.trim().trim_end_matches("dB").trim().parse().ok()
-                                    }
-                                }),
-                        )
-                        .on_hover_text(Text::AdjustVolumeHint.text())
-                        .changed();
-                    if ui
-                        .add_enabled(gain_db != 0, egui::Button::new(Text::ResetGain.text()))
-                        .on_hover_text(Text::ResetGainHint.text())
-                        .clicked()
-                    {
-                        gain_db = 0;
-                        changed = true;
-                    }
-                });
-            });
-            ui.scope(|ui| {
-                ui.spacing_mut().slider_width = ui.available_width();
-                let slider = ui.add(
-                    egui::Slider::new(&mut gain_db, GainDb::MIN_VALUE..=GainDb::MAX_VALUE)
-                        .step_by(1.0)
-                        .show_value(false),
-                );
-                changed |= slider.changed();
-                // Zero lies at the midpoint of this symmetric, linear range.
-                let marker = slider.rect.center_bottom() + egui::vec2(0.0, 2.0);
-                ui.painter()
-                    .circle_filled(marker, 2.0, ui.visuals().weak_text_color());
-            });
-            if changed {
-                self.config.gain_db = GainDb::new(gain_db);
-            }
-            ui.checkbox(
-                &mut self.config.playback_include_microphone_audio,
-                Text::IncludeMicrophoneAudio.text(),
-            );
-        });
+        let busy = self.save.is_some() || self.editing_effect.is_some();
+        ui.add_enabled_ui(!busy, |ui| self.effects_ui(ui));
+        self.effect_settings_ui(ui.ctx());
+        if self.config != self.saved {
+            self.undone = None;
+        }
         ui.horizontal_wrapped(|ui| {
             let dirty = self.config != self.saved;
             if ui
@@ -215,11 +119,24 @@ impl VoicePanel {
             {
                 command = Some(Command::Save);
             }
+            let change_label = if self.undone.is_some() {
+                Text::RedoChanges
+            } else {
+                Text::UndoChanges
+            };
             if ui
-                .add_enabled(!busy && dirty, egui::Button::new(Text::UndoChanges.text()))
+                .add_enabled(
+                    !busy && (dirty || self.undone.is_some()),
+                    egui::Button::new(change_label.text()),
+                )
                 .clicked()
             {
-                self.config = self.saved.clone();
+                if let Some(undone) = self.undone.take() {
+                    self.config = undone;
+                } else {
+                    self.undone = Some(mem::replace(&mut self.config, self.saved.clone()));
+                }
+                self.effects_changed(ui.ctx());
             }
             if trailing_button(
                 ui,
@@ -229,6 +146,8 @@ impl VoicePanel {
             .clicked()
             {
                 self.config = defaults;
+                self.undone = None;
+                self.effects_changed(ui.ctx());
             }
         });
         self.preview.set_config(&self.config);
@@ -237,9 +156,168 @@ impl VoicePanel {
         } else if self.config != self.saved {
             warning(ui, Text::UnsavedVoiceConfig.text());
         } else {
-            hint(ui, Text::VoiceConfigApplied.text());
+            hint(ui, Text::VoiceConfigSaved.text());
         }
         command
+    }
+
+    pub fn cancel_delete(&mut self) {
+        self.pending_delete = None;
+    }
+
+    fn effects_changed(&mut self, ctx: &egui::Context) {
+        // A row can now display a different effect at the same index.
+        self.cancel_delete();
+        if egui::DragAndDrop::has_payload_of_type::<DraggedEffect>(ctx) {
+            egui::DragAndDrop::clear_payload(ctx);
+        }
+        ctx.memory_mut(|memory| {
+            if let Some(focused) = memory.focused() {
+                memory.surrender_focus(focused);
+            }
+        });
+        ctx.request_repaint();
+    }
+
+    fn effects_ui(&mut self, ui: &mut egui::Ui) {
+        if !ui.is_enabled()
+            || ui.input(|input| {
+                !input.focused
+                    || input.smooth_scroll_delta != egui::Vec2::ZERO
+                    || input.pointer.is_decidedly_dragging()
+                    || input.key_pressed(egui::Key::Escape)
+            })
+        {
+            self.cancel_delete();
+        }
+        let full = self.config.effects.len() >= MAX_EFFECT_CARDS;
+        let mut added = None;
+        ui.horizontal(|ui| {
+            ui.strong(Text::SoundProcessingChain.text());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut add = icon_button(ui, !full, ButtonIcon::AddEffect);
+                if full {
+                    add = add.on_disabled_hover_text(Text::EffectChainFull.text());
+                }
+                egui::Popup::menu(&add).show(|ui| {
+                    for effect in [
+                        Effect::Gain { db: GainDb::new(0) },
+                        Effect::Eq {
+                            mode: EqMode::Bell,
+                            frequency_hz: 1_000,
+                            gain_db: 0,
+                            q_hundredths: 71,
+                        },
+                        Effect::Denoise {
+                            strength: NoiseReductionDb::new(24),
+                        },
+                        Effect::SoundMix {
+                            mute_microphone: false,
+                        },
+                        Effect::Limiter {
+                            ceiling_db: -1,
+                            release_ms: 80,
+                        },
+                    ] {
+                        let unique =
+                            matches!(effect, Effect::Denoise { .. } | Effect::SoundMix { .. });
+                        let exists = unique
+                            && self.config.effects.iter().any(|card| {
+                                mem::discriminant(&card.effect) == mem::discriminant(&effect)
+                            });
+                        if ui
+                            .add_enabled(!exists, egui::Button::new(effect_name(effect).text()))
+                            .clicked()
+                        {
+                            added = Some(effect);
+                            ui.close();
+                        }
+                    }
+                });
+            });
+        });
+
+        let count = self.config.effects.len();
+        let origin = ui.next_widget_position();
+        let width = ui.available_width();
+        let spacing = ui.spacing().item_spacing.y;
+        let row_step = ICON_BUTTON_SIZE + spacing;
+        let can_reorder = ui.is_enabled() && count > 1;
+        let mut row_action = None;
+        for (index, card) in self.config.effects.iter_mut().enumerate() {
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(width, ICON_BUTTON_SIZE), egui::Sense::hover());
+            let mut row = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(index)
+                    .max_rect(rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            row.spacing_mut().item_spacing.x = 6.0;
+            let confirming = self.pending_delete == Some(index);
+            if let Some(action) = effect_row(&mut row, index, card, can_reorder, confirming) {
+                row_action = Some((index, action));
+            }
+        }
+
+        let rows_rect = egui::Rect::from_min_size(
+            origin - egui::vec2(0.0, spacing * 0.5),
+            egui::vec2(width, row_step * count as f32),
+        );
+        if let Some((index, action)) = row_action {
+            match action {
+                EffectRowAction::Delete if self.pending_delete == Some(index) => {
+                    self.config.effects.remove(index);
+                    self.effects_changed(ui.ctx());
+                }
+                EffectRowAction::Delete => self.pending_delete = Some(index),
+                EffectRowAction::OpenSettings => {
+                    self.cancel_delete();
+                    self.editing_effect = Some(index);
+                }
+            }
+            ui.ctx().request_repaint();
+        } else if can_reorder && let Some((from, to)) = effect_drop(ui, rows_rect, row_step, count)
+        {
+            let card = self.config.effects.remove(from);
+            self.config.effects.insert(to, card);
+            self.effects_changed(ui.ctx());
+        } else if self.pending_delete.is_some() && ui.input(|input| input.pointer.any_click()) {
+            self.cancel_delete();
+            ui.ctx().request_repaint();
+        }
+
+        if let Some(effect) = added {
+            self.config.effects.push(EffectCard {
+                enabled: true,
+                effect,
+            });
+            self.effects_changed(ui.ctx());
+        }
+    }
+
+    fn effect_settings_ui(&mut self, ctx: &egui::Context) {
+        let Some(index) = self.editing_effect else {
+            return;
+        };
+        let Some(card) = self.config.effects.get_mut(index) else {
+            self.editing_effect = None;
+            return;
+        };
+        let response = egui::Modal::new(egui::Id::unique(("effect_settings", index)))
+            .frame(egui::Frame::popup(&ctx.style_of(ctx.theme())).inner_margin(16))
+            .show(ctx, |ui| {
+                ui.heading(effect_name(card.effect).text());
+                ui.add_space(8.0);
+                effect_settings(ui, &mut card.effect);
+                ui.add_space(8.0);
+                if ui.button(Text::Done.text()).clicked() {
+                    ui.close();
+                }
+            });
+        if response.should_close() {
+            self.editing_effect = None;
+        }
     }
 
     pub fn recording_ui(
@@ -342,5 +420,265 @@ impl VoicePanel {
             ui.label(Message::Recorded { duration_secs }.text());
         }
         command
+    }
+}
+
+struct DraggedEffect(usize);
+
+enum EffectRowAction {
+    Delete,
+    OpenSettings,
+}
+
+fn effect_name(effect: Effect) -> Text {
+    match effect {
+        Effect::Gain { .. } => Text::EffectGain,
+        Effect::Denoise { .. } => Text::NoiseReduction,
+        Effect::Eq { .. } => Text::EffectEq,
+        Effect::SoundMix { .. } => Text::EffectSoundMix,
+        Effect::Limiter { .. } => Text::EffectLimiter,
+    }
+}
+
+fn effect_row(
+    ui: &mut egui::Ui,
+    index: usize,
+    card: &mut EffectCard,
+    can_reorder: bool,
+    confirming_delete: bool,
+) -> Option<EffectRowAction> {
+    let name_width = (ui.available_width() * 0.26).clamp(64.0, 108.0);
+    let handle = icon_button(
+        ui,
+        can_reorder,
+        ButtonIcon::Reorder {
+            label: Text::ReorderEffect,
+            hint: Text::ReorderEffect,
+        },
+    )
+    .on_hover_cursor(egui::CursorIcon::Grab);
+    if can_reorder && handle.drag_started_by(egui::PointerButton::Primary) {
+        egui::DragAndDrop::set_payload(ui.ctx(), DraggedEffect(index));
+    }
+
+    let name = effect_name(card.effect).text();
+    let checkbox = ui
+        .add_sized(
+            [22.0, ICON_BUTTON_SIZE],
+            egui::Checkbox::without_text(&mut card.enabled),
+        )
+        .on_hover_text(if card.enabled {
+            Text::DisableEffect.text()
+        } else {
+            Text::EnableEffect.text()
+        });
+    checkbox.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::CheckBox, checkbox.enabled(), card.enabled, name)
+    });
+
+    if !card.enabled {
+        ui.multiply_opacity(0.6);
+    }
+    ui.add_sized(
+        [name_width, ICON_BUTTON_SIZE],
+        egui::Label::new(name).truncate(),
+    );
+
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let icon = if confirming_delete {
+            ButtonIcon::ConfirmDelete {
+                label: Text::ConfirmRemoveEffect,
+                hint: Text::ConfirmRemoveEffectHint,
+            }
+        } else {
+            ButtonIcon::Delete {
+                label: Text::RemoveEffect,
+                hint: Text::RemoveEffect,
+            }
+        };
+        let remove = icon_button(ui, true, icon);
+        let open_settings = matches!(card.effect, Effect::Eq { .. } | Effect::Limiter { .. })
+            && icon_button(ui, true, ButtonIcon::EffectSettings).clicked();
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.shrink_clip_rect(ui.max_rect());
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            let slider_width = (ui.available_width() - 72.0).clamp(20.0, 132.0);
+            ui.spacing_mut().slider_width = slider_width;
+            ui.spacing_mut().button_padding.x = 4.0;
+            effect_controls(ui, &mut card.effect);
+        });
+        if open_settings {
+            Some(EffectRowAction::OpenSettings)
+        } else if remove.clicked() {
+            Some(EffectRowAction::Delete)
+        } else {
+            None
+        }
+    })
+    .inner
+}
+
+/// One list-level target accepts drops between rows, including across controls.
+fn effect_drop(
+    ui: &mut egui::Ui,
+    rows: egui::Rect,
+    row_step: f32,
+    count: usize,
+) -> Option<(usize, usize)> {
+    let payload = egui::DragAndDrop::payload::<DraggedEffect>(ui.ctx())?;
+    let from = payload.0;
+    if from >= count {
+        return None;
+    }
+    let pointer = ui.input(|input| input.pointer.interact_pos())?;
+    let viewport = ui.clip_rect();
+    let visible_rows = rows.intersect(viewport);
+    if !visible_rows.contains(pointer) {
+        return None;
+    }
+
+    let slot = ((pointer.y - rows.top()) / row_step)
+        .round()
+        .clamp(0.0, count as f32) as usize;
+    let to = slot - usize::from(from < slot);
+    if to != from {
+        let y =
+            (rows.top() + row_step * slot as f32).clamp(visible_rows.top(), visible_rows.bottom());
+        ui.painter()
+            .hline(rows.x_range(), y, ui.visuals().selection.stroke);
+    }
+    if ui.input(|input| input.pointer.primary_released()) {
+        egui::DragAndDrop::clear_payload(ui.ctx());
+        return (from != to).then_some((from, to));
+    }
+
+    let edge = 30.0_f32.min(viewport.height() * 0.5);
+    let direction = if rows.top() < viewport.top() && pointer.y < viewport.top() + edge {
+        1.0
+    } else if rows.bottom() > viewport.bottom() && pointer.y > viewport.bottom() - edge {
+        -1.0
+    } else {
+        0.0
+    };
+    if direction != 0.0 {
+        let delta = ui.input(|input| input.stable_dt.min(0.1)) * 600.0;
+        ui.scroll_with_delta_animation(
+            egui::vec2(0.0, direction * delta),
+            egui::style::ScrollAnimation::none(),
+        );
+        ui.ctx().request_repaint();
+    }
+    None
+}
+
+fn effect_controls(ui: &mut egui::Ui, effect: &mut Effect) {
+    match effect {
+        Effect::Gain { db } => {
+            let mut value = db.as_i8();
+            if ui
+                .add(
+                    egui::Slider::new(&mut value, GainDb::MIN_VALUE..=GainDb::MAX_VALUE)
+                        .custom_formatter(|value, _| {
+                            if value <= f64::from(GainDb::MIN_VALUE) {
+                                Text::Mute.text().into()
+                            } else if value == 0.0 {
+                                "0 dB".into()
+                            } else {
+                                format!("{value:+.0} dB")
+                            }
+                        })
+                        .custom_parser(|text| {
+                            if Text::Mute.matches_input(text) {
+                                Some(f64::from(GainDb::MIN_VALUE))
+                            } else {
+                                text.trim().trim_end_matches("dB").trim().parse().ok()
+                            }
+                        }),
+                )
+                .changed()
+            {
+                *db = GainDb::new(value);
+            }
+        }
+        Effect::Denoise { strength } => {
+            let mut value = strength.as_u8();
+            if ui
+                .add(
+                    egui::Slider::new(
+                        &mut value,
+                        NoiseReductionDb::MIN_VALUE..=NoiseReductionDb::MAX_VALUE,
+                    )
+                    .suffix(" dB"),
+                )
+                .on_hover_text(Text::EffectStrength.text())
+                .changed()
+            {
+                *strength = NoiseReductionDb::new(value);
+            }
+        }
+        Effect::Eq { frequency_hz, .. } => {
+            ui.add(
+                egui::Slider::new(frequency_hz, 20..=20_000)
+                    .logarithmic(true)
+                    .suffix(" Hz"),
+            )
+            .on_hover_text(Text::EffectFrequency.text());
+        }
+        Effect::SoundMix { mute_microphone } => {
+            ui.checkbox(mute_microphone, Text::MuteMicrophone.text())
+                .on_hover_text(Text::MuteMicrophoneHint.text());
+        }
+        Effect::Limiter { ceiling_db, .. } => {
+            ui.add(egui::Slider::new(ceiling_db, -30..=0).suffix(" dB"))
+                .on_hover_text(Text::LimiterCeiling.text());
+        }
+    }
+}
+
+fn effect_settings(ui: &mut egui::Ui, effect: &mut Effect) {
+    match effect {
+        Effect::Eq {
+            mode,
+            gain_db,
+            q_hundredths,
+            ..
+        } => {
+            egui::ComboBox::from_id_salt("eq_mode")
+                .selected_text(match mode {
+                    EqMode::Bell => Text::EqBell.text(),
+                    EqMode::HighPass => Text::EqHighPass.text(),
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(mode, EqMode::Bell, Text::EqBell.text());
+                    ui.selectable_value(mode, EqMode::HighPass, Text::EqHighPass.text());
+                });
+            if *mode == EqMode::Bell {
+                ui.add(
+                    egui::Slider::new(gain_db, -24..=24)
+                        .text(Text::EffectGain.text())
+                        .suffix(" dB"),
+                );
+            }
+            let mut q = f64::from(*q_hundredths) / 100.0;
+            if ui
+                .add(
+                    egui::Slider::new(&mut q, 0.25..=10.0)
+                        .text("Q")
+                        .fixed_decimals(2),
+                )
+                .changed()
+            {
+                *q_hundredths = (q * 100.0).round() as u16;
+            }
+        }
+        Effect::Limiter { release_ms, .. } => {
+            ui.add(
+                egui::Slider::new(release_ms, 10..=500)
+                    .text(Text::LimiterRelease.text())
+                    .suffix(" ms"),
+            )
+            .on_hover_text(Text::LimiterReleaseHint.text());
+        }
+        _ => {}
     }
 }

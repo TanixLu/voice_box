@@ -1,4 +1,4 @@
-//! VoiceBox APO: DeepFilterNet3 denoising, microphone gain, and playback mixing.
+//! VoiceBox APO with a configurable sound processing chain.
 //!
 //! Layout: `com` is the only module the audio engine calls into. It reaches the non-real-time
 //! services below it: `config` (registry watcher feeding `RtConfig`), `injection` (soundboard
@@ -6,6 +6,7 @@
 //! threads) and `etw` (diagnostics). DSP itself lives in `voice_box_shared::dsp` so the EXE
 //! previews the same chain.
 
+mod chain_updates;
 mod com;
 mod config;
 mod etw;

@@ -555,7 +555,10 @@ impl VoiceBoxApp {
 
                 match self.tab {
                     Tab::Voice => commands = self.voice_tab_ui(ui, microphone_others, voice_others),
-                    Tab::Soundboard => self.soundboard.ui(ui, soundboard_others),
+                    Tab::Soundboard => {
+                        self.voice.cancel_delete();
+                        self.soundboard.ui(ui, soundboard_others);
+                    }
                 }
             });
 

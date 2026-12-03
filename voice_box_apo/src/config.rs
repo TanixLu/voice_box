@@ -1,8 +1,8 @@
-//! APO configuration registry notifications and effect events stay off the real-time thread.
+//! Registry notifications, session configuration, and non-RT DSP preparation.
 
-use std::sync::{
-    Arc, Mutex, MutexGuard,
-    atomic::{AtomicU32, Ordering},
+use std::{
+    sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, Instant},
 };
 
 use windows::{
@@ -23,36 +23,22 @@ use windows::{
     core::HSTRING,
 };
 
-use voice_box_shared::apo_config::{APO_CONFIG_KEY, ApoConfig, GainDb, NoiseReductionDb};
+use voice_box_shared::apo_config::{APO_CONFIG_KEY, ApoConfig};
 
-use crate::{etw, worker};
-
-const NOISE_REDUCTION_MASK: u32 = 0xFF00;
-const GAIN_DB_MASK: u32 = 0x00FF;
-const INCLUDE_MICROPHONE_MASK: u32 = 1 << 16;
-
-fn apo_config_to_bits(apo_config: ApoConfig) -> u32 {
-    (u32::from(apo_config.noise_reduction_db.as_u8()) << 8)
-        | (apo_config.gain_db.as_i8() as u32 & GAIN_DB_MASK)
-        | if apo_config.playback_include_microphone_audio {
-            INCLUDE_MICROPHONE_MASK
-        } else {
-            0
-        }
-}
-
-fn bits_to_apo_config(bits: u32) -> ApoConfig {
-    ApoConfig {
-        noise_reduction_db: NoiseReductionDb::new(((bits & NOISE_REDUCTION_MASK) >> 8) as u8),
-        gain_db: GainDb::new((bits & GAIN_DB_MASK) as i8),
-        playback_include_microphone_audio: (bits & INCLUDE_MICROPHONE_MASK) != 0,
-    }
-}
+use crate::{chain_updates::ChainUpdates, etw, worker};
 
 struct Event(HANDLE);
 impl Event {
-    fn handle(&self) -> HANDLE {
-        self.0
+    fn new(manual_reset: bool) -> windows::core::Result<Self> {
+        Ok(Self(unsafe {
+            CreateEventW(None, manual_reset, false, None)?
+        }))
+    }
+
+    fn signal(&self) {
+        unsafe {
+            let _ = SetEvent(self.0);
+        }
     }
 }
 // Owned kernel event handles may be signalled and waited from different threads.
@@ -66,54 +52,41 @@ impl Drop for Event {
     }
 }
 
-struct EffectsListEvents {
-    all: Option<Event>,
-    controllable: Option<Event>,
+#[derive(Default)]
+struct ConfigState {
+    config: ApoConfig,
+    all_effects: Option<Event>,
+    controllable_effects: Option<Event>,
 }
 
-pub struct RtConfig {
-    atomic_bits: AtomicU32,
-    // Only APO configuration updates and COM discovery touch this mutex. RT loads bits alone.
-    effects_list_events: Mutex<EffectsListEvents>,
-}
+#[derive(Default)]
+pub struct SharedConfig(Mutex<ConfigState>);
 
-impl Default for RtConfig {
-    fn default() -> Self {
-        Self {
-            atomic_bits: AtomicU32::new(apo_config_to_bits(ApoConfig::default())),
-            effects_list_events: Mutex::new(EffectsListEvents {
-                all: None,
-                controllable: None,
-            }),
-        }
-    }
-}
-impl RtConfig {
-    fn lock_events(&self) -> MutexGuard<'_, EffectsListEvents> {
-        self.effects_list_events
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+impl SharedConfig {
+    fn lock(&self) -> MutexGuard<'_, ConfigState> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
     }
 
     pub fn load(&self) -> ApoConfig {
-        // The entire RT snapshot fits in one atomic; subscriptions use lock_events.
-        bits_to_apo_config(self.atomic_bits.load(Ordering::Relaxed))
+        self.lock().config.clone()
     }
-    pub fn store(&self, apo_config: ApoConfig) {
-        // Subscription plus its returned snapshot must be serialized with updates.
-        let events = self.lock_events();
-        let previous = self
-            .atomic_bits
-            .swap(apo_config_to_bits(apo_config.clone()), Ordering::Relaxed);
-        let denoising_was_enabled = (previous & NOISE_REDUCTION_MASK) != 0;
-        if denoising_was_enabled != apo_config.noise_reduction_db.is_enabled() {
-            unsafe {
-                if let Some(event) = &events.all {
-                    let _ = SetEvent(event.handle());
-                }
-                if let Some(event) = &events.controllable {
-                    let _ = SetEvent(event.handle());
-                }
+
+    fn newer_than(&self, previous: &ApoConfig) -> Option<ApoConfig> {
+        let state = self.lock();
+        (state.config != *previous).then(|| state.config.clone())
+    }
+
+    fn store(&self, config: ApoConfig) {
+        // Subscription and its returned snapshot are serialized with notifications.
+        let mut state = self.lock();
+        let changed = state.config.denoising_enabled() != config.denoising_enabled();
+        state.config = config;
+        if changed {
+            if let Some(event) = &state.all_effects {
+                event.signal();
+            }
+            if let Some(event) = &state.controllable_effects {
+                event.signal();
             }
         }
     }
@@ -137,13 +110,13 @@ impl RtConfig {
             }
             Some(Event(duplicate))
         };
-        let mut events = self.lock_events();
+        let mut state = self.lock();
         if controllable {
-            events.controllable = event;
+            state.controllable_effects = event;
         } else {
-            events.all = event;
+            state.all_effects = event;
         }
-        Ok(self.load().noise_reduction_db.is_enabled())
+        Ok(state.config.denoising_enabled())
     }
 
     pub fn subscribe_effects_list(&self, event: HANDLE) -> windows::core::Result<bool> {
@@ -158,43 +131,66 @@ impl RtConfig {
     }
 
     pub fn clear_effects_events(&self) {
-        // store() holds this same lock while signalling, so no notification can
-        // be sent through these subscriptions after they have been cleared.
-        let mut events = self.lock_events();
-        events.all = None;
-        events.controllable = None;
+        // store() holds this same lock while signalling.
+        let mut state = self.lock();
+        state.all_effects = None;
+        state.controllable_effects = None;
     }
+}
+
+struct SessionChange {
+    event: Event,
+    // The outer Option indicates whether an attach or detach is pending.
+    pending: Mutex<Option<Option<ChainUpdates>>>,
 }
 
 pub struct ConfigWatcher {
     stop: Arc<Event>,
+    session_change: Arc<SessionChange>,
 }
+
 impl ConfigWatcher {
-    pub fn start(config: Arc<RtConfig>) -> windows::core::Result<Self> {
+    pub fn start(config: Arc<SharedConfig>) -> windows::core::Result<Self> {
         if let Ok(apo_config) = ApoConfig::load() {
             config.store(apo_config);
         }
-        let stop = Arc::new(Event(unsafe { CreateEventW(None, true, false, None)? }));
-        let changed = Event(unsafe { CreateEventW(None, false, false, None)? });
+        let stop = Arc::new(Event::new(true)?);
+        let changed = Event::new(false)?;
+        let session_change = Arc::new(SessionChange {
+            event: Event::new(false)?,
+            pending: Mutex::new(None),
+        });
         let worker_stop = Arc::clone(&stop);
+        let worker_session_change = Arc::clone(&session_change);
         worker::spawn("VoiceBoxConfigWatcher", move || {
-            run(&worker_stop, &changed, &config)
+            run(&worker_stop, &changed, &worker_session_change, &config);
         })?;
-        Ok(Self { stop })
+        Ok(Self {
+            stop,
+            session_change,
+        })
     }
-}
-impl Drop for ConfigWatcher {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = SetEvent(self.stop.handle());
-        }
-        // The detached thread retains config and its DLL reference until exit.
-        // Never join while an audio-engine control callback may hold a lock.
+
+    pub fn set_session(&self, session: Option<ChainUpdates>) {
+        *self
+            .session_change
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(session);
+        self.session_change.event.signal();
     }
 }
 
-/// The key is missing until the GUI first saves, so it is retried until it can be watched.
-const RETRY_INTERVAL_MS: u32 = 2_000;
+impl Drop for ConfigWatcher {
+    fn drop(&mut self) {
+        self.stop.signal();
+        // The worker retains its state and DLL reference until it exits.
+    }
+}
+
+const REGISTRY_RETRY: Duration = Duration::from_secs(2);
+const COMPLETION_POLL: Duration = Duration::from_millis(10);
+const PREPARATION_RETRY: Duration = Duration::from_secs(1);
 
 struct Key(HKEY);
 impl Drop for Key {
@@ -214,41 +210,109 @@ fn open_key() -> Option<Key> {
     Some(Key(key))
 }
 
-fn run(stop: &Event, changed: &Event, config: &RtConfig) {
+fn run(stop: &Event, changed: &Event, session_change: &SessionChange, config: &SharedConfig) {
     let mut key = None;
-    let mut faulted = false;
+    let mut registry_faulted = false;
+    let mut registry_reload = Some(Instant::now());
+    let mut session = None;
+    let mut failed_preparation = None::<(ApoConfig, Instant)>;
+    let handles = [stop.0, changed.0, session_change.event.0];
     loop {
-        // Arm the notification before reading so a concurrent save is not lost.
-        key = key.or_else(open_key).filter(|key: &Key| {
-            let filter = REG_NOTIFY_CHANGE_LAST_SET;
-            unsafe { RegNotifyChangeKeyValue(key.0, false, filter, Some(changed.handle()), true) }
+        if registry_reload.is_some_and(|deadline| Instant::now() >= deadline) {
+            // Arm before reading to cover a save racing the reload.
+            key = key.or_else(open_key).filter(|key: &Key| {
+                unsafe {
+                    RegNotifyChangeKeyValue(
+                        key.0,
+                        false,
+                        REG_NOTIFY_CHANGE_LAST_SET,
+                        Some(changed.0),
+                        true,
+                    )
+                }
                 .is_ok()
-        });
-        match ApoConfig::load() {
-            Ok(apo_config) => {
-                config.store(apo_config);
-                log_status_change(&mut faulted, None);
+            });
+            match ApoConfig::load() {
+                Ok(target) => {
+                    config.store(target);
+                    log_status_change(&mut registry_faulted, None);
+                }
+                Err(error) => log_status_change(&mut registry_faulted, Some(&error)),
             }
-            Err(error) => log_status_change(&mut faulted, Some(&error)),
+            registry_reload = key.is_none().then(|| Instant::now() + REGISTRY_RETRY);
         }
-        let timeout = if key.is_some() {
-            INFINITE
-        } else {
-            RETRY_INTERVAL_MS
-        };
-        let handles = [stop.handle(), changed.handle()];
-        match unsafe { WaitForMultipleObjects(&handles, false, timeout) } {
-            WAIT_OBJECT_0 => break,
-            WAIT_FAILED => {
-                let error = windows::core::Error::from_thread();
-                etw::apo_log!(
-                    etw::level::ERROR,
-                    etw::keyword::APO_CONFIG,
-                    "APO configuration wait failed; watcher exiting: {error}"
-                );
-                break;
+        if let Some(new_session) = session_change
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            session = new_session;
+            failed_preparation = None;
+        }
+
+        let dsp_poll = session.as_mut().and_then(|session| {
+            if !session.collect() {
+                return Some(Instant::now() + COMPLETION_POLL);
             }
-            _ => {}
+            let target = config.newer_than(session.last_submitted())?;
+            if let Some((failed_target, deadline)) = &failed_preparation
+                && *failed_target == target
+                && Instant::now() < *deadline
+            {
+                return Some(*deadline);
+            }
+            match session.submit(&target) {
+                Ok(()) => {
+                    failed_preparation = None;
+                    Some(Instant::now() + COMPLETION_POLL)
+                }
+                Err(error) => {
+                    if failed_preparation
+                        .as_ref()
+                        .is_none_or(|(failed_target, _)| *failed_target != target)
+                    {
+                        etw::apo_log!(
+                            etw::level::WARNING,
+                            etw::keyword::APO_CONFIG,
+                            "Could not prepare DSP chain, keeping the current chain: {error}"
+                        );
+                    }
+                    let deadline = Instant::now() + PREPARATION_RETRY;
+                    failed_preparation = Some((target, deadline));
+                    Some(deadline)
+                }
+            }
+        });
+
+        let timeout =
+            registry_reload
+                .into_iter()
+                .chain(dsp_poll)
+                .min()
+                .map_or(INFINITE, |deadline| {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        0
+                    } else {
+                        remaining.as_millis() as u32 + 1
+                    }
+                });
+        let result = unsafe { WaitForMultipleObjects(&handles, false, timeout) };
+        if result == WAIT_OBJECT_0 {
+            break;
+        }
+        if result == WAIT_FAILED {
+            let error = windows::core::Error::from_thread();
+            etw::apo_log!(
+                etw::level::ERROR,
+                etw::keyword::APO_CONFIG,
+                "APO configuration wait failed; watcher exiting: {error}"
+            );
+            break;
+        }
+        if result.0 == WAIT_OBJECT_0.0 + 1 {
+            registry_reload = Some(Instant::now());
         }
     }
 }
@@ -262,7 +326,7 @@ fn log_status_change(faulted: &mut bool, error: Option<&anyhow::Error>) {
         etw::apo_log!(
             etw::level::WARNING,
             etw::keyword::APO_CONFIG,
-            "APO configuration reload failed; will retry: {error:#}"
+            "APO configuration reload failed; keeping previous configuration: {error:#}"
         );
     } else {
         etw::apo_log!(

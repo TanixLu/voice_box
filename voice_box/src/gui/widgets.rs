@@ -5,7 +5,7 @@ use crate::{
     plugin::PluginStatus,
 };
 
-const ICON_BUTTON_SIZE: f32 = 30.0;
+pub const ICON_BUTTON_SIZE: f32 = 30.0;
 
 /// Right-align a trailing button when it fits, otherwise let the row wrap it.
 /// Call inside `Ui::horizontal_wrapped`.
@@ -32,9 +32,11 @@ pub fn trailing_button(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::R
 pub enum ButtonIcon {
     Close,
     ClearHotkey,
-    Delete,
-    ConfirmDelete,
-    Reorder,
+    Delete { label: Text, hint: Text },
+    ConfirmDelete { label: Text, hint: Text },
+    Reorder { label: Text, hint: Text },
+    AddEffect,
+    EffectSettings,
 }
 
 pub fn icon_button(ui: &mut egui::Ui, enabled: bool, icon: ButtonIcon) -> egui::Response {
@@ -42,12 +44,12 @@ pub fn icon_button(ui: &mut egui::Ui, enabled: bool, icon: ButtonIcon) -> egui::
     if matches!(icon, ButtonIcon::Close) {
         button = button.frame_when_inactive(false);
     }
-    if matches!(icon, ButtonIcon::Reorder) {
+    if matches!(icon, ButtonIcon::Reorder { .. }) {
         button = button
             .frame_when_inactive(false)
             .sense(egui::Sense::click_and_drag());
     }
-    let confirming = matches!(icon, ButtonIcon::ConfirmDelete);
+    let confirming = matches!(icon, ButtonIcon::ConfirmDelete { .. });
     if confirming {
         let color = ui.visuals().error_fg_color;
         button = button
@@ -65,13 +67,13 @@ pub fn icon_button(ui: &mut egui::Ui, enabled: bool, icon: ButtonIcon) -> egui::
     let point = |x, y| center + egui::vec2(x, y);
     let painter = ui.painter();
     let (label, tooltip) = match icon {
-        ButtonIcon::Reorder => {
+        ButtonIcon::Reorder { label, hint } => {
             for x in [-3.0, 3.0] {
                 for y in [-6.0, 0.0, 6.0] {
                     painter.circle_filled(point(x, y), 1.5, color);
                 }
             }
-            (Text::ReorderSound.text(), Text::ReorderSoundHint.text())
+            (label.text(), hint.text())
         }
         ButtonIcon::Close | ButtonIcon::ClearHotkey => {
             painter.line_segment([point(-4.0, -4.0), point(4.0, 4.0)], stroke);
@@ -82,7 +84,7 @@ pub fn icon_button(ui: &mut egui::Ui, enabled: bool, icon: ButtonIcon) -> egui::
                 (Text::ClearHotkey.text(), Text::ClearHotkey.text())
             }
         }
-        ButtonIcon::Delete => {
+        ButtonIcon::Delete { label, hint } => {
             painter.line_segment([point(-6.0, -4.0), point(6.0, -4.0)], stroke);
             painter.add(egui::Shape::line(
                 vec![
@@ -104,17 +106,25 @@ pub fn icon_button(ui: &mut egui::Ui, enabled: bool, icon: ButtonIcon) -> egui::
             ));
             painter.line_segment([point(-2.0, -1.0), point(-1.5, 4.0)], stroke);
             painter.line_segment([point(2.0, -1.0), point(1.5, 4.0)], stroke);
-            (Text::DeleteSound.text(), Text::DeleteSoundHint.text())
+            (label.text(), hint.text())
         }
-        ButtonIcon::ConfirmDelete => {
+        ButtonIcon::ConfirmDelete { label, hint } => {
             painter.add(egui::Shape::line(
                 vec![point(-5.0, 0.0), point(-1.0, 4.0), point(6.0, -4.0)],
                 stroke,
             ));
-            (
-                Text::ConfirmDeleteSound.text(),
-                Text::ConfirmDeleteSoundHint.text(),
-            )
+            (label.text(), hint.text())
+        }
+        ButtonIcon::AddEffect => {
+            painter.line_segment([point(-6.0, 0.0), point(6.0, 0.0)], stroke);
+            painter.line_segment([point(0.0, -6.0), point(0.0, 6.0)], stroke);
+            (Text::AddEffect.text(), Text::AddEffect.text())
+        }
+        ButtonIcon::EffectSettings => {
+            for x in [-5.0, 0.0, 5.0] {
+                painter.circle_filled(point(x, 0.0), 1.1, color);
+            }
+            (Text::EffectSettings.text(), Text::EffectSettings.text())
         }
     };
     response

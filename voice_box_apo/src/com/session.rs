@@ -8,24 +8,29 @@ use std::{
     },
 };
 
-use voice_box_shared::{apo_config::ApoConfig, dsp::AudioProcessor};
-
-use crate::{injection::Injection, memory::Resident};
+use crate::{
+    chain_updates::{ChainUpdateReader, SessionProcessor},
+    injection::Injection,
+    memory::Resident,
+};
 
 pub(super) struct ProcessingSession {
-    dsp: Resident<AudioProcessor>,
+    dsp: Resident<SessionProcessor>,
+    updates: Option<ChainUpdateReader>,
     injection: Option<Injection>,
     max_input_frames: u32,
 }
 
 impl ProcessingSession {
     pub(super) fn new(
-        dsp: Resident<AudioProcessor>,
+        dsp: Resident<SessionProcessor>,
+        updates: Option<ChainUpdateReader>,
         injection: Option<Injection>,
         max_input_frames: u32,
     ) -> Self {
         Self {
             dsp,
+            updates,
             injection,
             max_input_frames,
         }
@@ -141,12 +146,17 @@ impl ProcessGuard<'_> {
         self.session.dsp.silence_byte()
     }
 
-    /// Reset and process without transferring ownership of any session resource.
+    /// Reset and process, handing completed chains back without dropping them.
     /// Returns whether the effects chain ran; bypass preserves input buffer flags.
-    pub(super) fn process(&mut self, buffer: &mut [u8], config: &ApoConfig, reset: bool) -> bool {
-        let ProcessingSession { dsp, injection, .. } = &mut *self.session;
+    pub(super) fn process(&mut self, buffer: &mut [u8], reset: bool) -> bool {
+        let ProcessingSession {
+            dsp,
+            updates,
+            injection,
+            ..
+        } = &mut *self.session;
         if reset {
-            dsp.reset(config);
+            dsp.reset();
             if let Some(injection) = injection {
                 injection.reset();
             }
@@ -154,11 +164,21 @@ impl ProcessGuard<'_> {
         if dsp.is_bypassed() {
             return false;
         }
+        if let Some(updates) = updates {
+            updates.apply(dsp);
+        }
         let frames = buffer.len() / dsp.frame_bytes();
         let playback = injection
             .as_mut()
             .and_then(|injection| injection.read(frames));
-        dsp.process_with_config(buffer, config, playback);
+        dsp.process(buffer, playback);
+        if let Some(retired) = dsp.take_retired() {
+            // A switch can only start with an update slot installed.
+            updates
+                .as_mut()
+                .expect("DSP updates are attached")
+                .finish(Some(retired));
+        }
         true
     }
 }

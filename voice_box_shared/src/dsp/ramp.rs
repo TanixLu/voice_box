@@ -26,8 +26,8 @@ impl Ramp {
         self.remaining = 0;
     }
 
-    pub fn current(&self) -> f32 {
-        self.current
+    pub fn finish(&mut self) {
+        self.reset(self.target);
     }
 
     pub fn set_target(&mut self, target: f32) {

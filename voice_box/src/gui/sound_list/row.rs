@@ -88,13 +88,20 @@ pub fn show(ui: &mut egui::Ui, row: Row<'_>, edit: Option<&mut RenameEditor>) ->
                 });
                 response.toggle_selection = checkbox.clicked();
             } else {
-                let handle = icon_button(ui, can_reorder, ButtonIcon::Reorder)
-                    .on_hover_cursor(egui::CursorIcon::Grab)
-                    .on_disabled_hover_text(if row.filter_empty {
-                        Text::ReorderSoundHint.text()
-                    } else {
-                        Text::ClearSearchToReorder.text()
-                    });
+                let handle = icon_button(
+                    ui,
+                    can_reorder,
+                    ButtonIcon::Reorder {
+                        label: Text::ReorderSound,
+                        hint: Text::ReorderSoundHint,
+                    },
+                )
+                .on_hover_cursor(egui::CursorIcon::Grab)
+                .on_disabled_hover_text(if row.filter_empty {
+                    Text::ReorderSoundHint.text()
+                } else {
+                    Text::ClearSearchToReorder.text()
+                });
                 if can_reorder {
                     if handle.drag_started_by(egui::PointerButton::Primary) {
                         egui::DragAndDrop::set_payload(ui.ctx(), index);
@@ -129,9 +136,15 @@ pub fn show(ui: &mut egui::Ui, row: Row<'_>, edit: Option<&mut RenameEditor>) ->
                 if row.selected.is_none() {
                     let confirming = row.confirming_delete;
                     let icon = if confirming {
-                        ButtonIcon::ConfirmDelete
+                        ButtonIcon::ConfirmDelete {
+                            label: Text::ConfirmDeleteSound,
+                            hint: Text::ConfirmDeleteSoundHint,
+                        }
                     } else {
-                        ButtonIcon::Delete
+                        ButtonIcon::Delete {
+                            label: Text::DeleteSound,
+                            hint: Text::DeleteSoundHint,
+                        }
                     };
                     if icon_button(ui, !renaming, icon).clicked() {
                         ui.ctx().request_repaint();

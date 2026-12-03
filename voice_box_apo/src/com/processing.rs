@@ -14,9 +14,10 @@ use windows::Win32::{
 };
 use windows_core::{HRESULT, Interface};
 
-use voice_box_shared::dsp::{AudioProcessor, target_latency_hns};
+use voice_box_shared::dsp::{AudioProcessor, ProcessingChain, target_latency_hns};
 
 use crate::{
+    chain_updates::ChainUpdates,
     com::{
         ApoCom,
         formats::{
@@ -41,13 +42,14 @@ pub unsafe extern "system" fn get_latency(this: *mut c_void, latency: *mut i64) 
     }
     let object = unsafe { &*object_from(this) };
     let control = object.control();
-    let config = object.config.load();
-    // Report the current configuration's steady-state target, not the transition cursor.
+    // The engine expects a fixed graph-latency snapshot after LockForProcess.
     unsafe {
-        *latency = if control.supports_effects {
+        *latency = if object.processing.is_accepting() {
+            control.locked_latency_hns
+        } else if control.supports_effects {
             control
                 .sample_rate
-                .map_or(0, |rate| target_latency_hns(rate, &config))
+                .map_or(0, |rate| target_latency_hns(rate, &object.config.load()))
         } else {
             0
         }
@@ -147,8 +149,6 @@ pub unsafe extern "system" fn lock_for_process(
     let resident_pages = if control.resident_pages.is_none() {
         match crate::memory::image_ranges().and_then(|mut ranges| {
             ranges.push((object as *const ApoCom as usize, size_of::<ApoCom>()));
-            let config = object.config.as_ref();
-            ranges.push((config as *const _ as usize, size_of_val(config)));
             crate::memory::LockedPages::new(ranges)
         }) {
             Ok(pages) => Some(pages),
@@ -162,26 +162,44 @@ pub unsafe extern "system" fn lock_for_process(
     } else {
         None
     };
-    // Capture all DSP allocations before publishing the prepared state.
-    // A failed construction or page lock leaves the previous state intact.
     let config = object.config.load();
+    let channels = input_format.dwSamplesPerFrame as usize;
+    let chain = if control.supports_effects {
+        match Resident::new(|| {
+            Ok(ProcessingChain::new(
+                sample_rate,
+                channels,
+                dfn3_rs::Model::embedded(),
+                &config,
+            ))
+        }) {
+            Ok(chain) => Some(chain),
+            Err(error) => return fail("cannot allocate or lock DSP chain", error.code()),
+        }
+    } else {
+        None
+    };
     let dsp = match Resident::new(|| {
-        AudioProcessor::new(
+        Ok(AudioProcessor::new(
             sample_format,
-            input_format.dwSamplesPerFrame as usize,
+            channels,
             sample_rate,
-            control.supports_effects,
-            dfn3_rs::Model::embedded(),
-            &config,
-        )
+            chain,
+        ))
     }) {
         Ok(dsp) => dsp,
         Err(error) => {
-            return fail(
-                "cannot allocate or lock speech enhancement state",
-                error.code(),
-            );
+            return fail("cannot allocate or lock DSP processor", error.code());
         }
+    };
+    let (worker_session, updates) = if control.supports_effects && control.config_watcher.is_some()
+    {
+        match ChainUpdates::new(config.clone(), sample_rate, channels) {
+            Ok((writer, reader)) => (Some(writer), Some(reader)),
+            Err(error) => return fail("cannot allocate or lock DSP update slot", error.code()),
+        }
+    } else {
+        (None, None)
     };
     let injection = if control.supports_effects
         && let Some(name) = control.soundboard_name.clone()
@@ -200,30 +218,34 @@ pub unsafe extern "system" fn lock_for_process(
     } else {
         None
     };
-    let session = ProcessingSession::new(dsp, injection, max_input_frames);
+    let session = ProcessingSession::new(dsp, updates, injection, max_input_frames);
     if let Some(pages) = resident_pages {
         control.resident_pages = Some(pages);
     }
     control.injection_stop = session.cancellation();
     control.sample_rate = Some(sample_rate);
+    control.locked_latency_hns = if control.supports_effects {
+        target_latency_hns(sample_rate, &config)
+    } else {
+        0
+    };
     control.input_channels = input_format.dwSamplesPerFrame;
     object.process_calls.store(0, Ordering::Relaxed);
     object.processed_frames.store(0, Ordering::Relaxed);
     object.reset_requested.store(false, Ordering::Relaxed);
     access.install(session);
+    if let Some(watcher) = &control.config_watcher {
+        watcher.set_session(worker_session);
+    }
     apo_log!(
         etw::level::INFO,
         etw::keyword::APO_CONFIG,
-        "LockForProcess completed instance={object:p} input_max_frames={} output_max_frames={} channels={} frame_bytes={frame_bytes} effect=denoise enabled={} target_latency_hns={}",
+        "LockForProcess completed instance={object:p} input_max_frames={} output_max_frames={} channels={} frame_bytes={frame_bytes} denoise={} locked_latency_hns={}",
         max_input_frames,
         max_output_frames,
         input_format.dwSamplesPerFrame,
-        config.noise_reduction_db.is_enabled(),
-        if control.supports_effects {
-            target_latency_hns(sample_rate, &config)
-        } else {
-            0
-        },
+        control.supports_effects && config.denoising_enabled(),
+        control.locked_latency_hns,
     );
     S_OK
 }
@@ -236,6 +258,9 @@ pub unsafe extern "system" fn unlock_for_process(this: *mut c_void) -> HRESULT {
     }
     if let Some(stop) = control.injection_stop.take() {
         stop.store(true, Ordering::Relaxed);
+    }
+    if let Some(watcher) = &control.config_watcher {
+        watcher.set_session(None);
     }
     // Never wait for a callback: retain its session until the next lock or drop.
     if let Some(access) = object.processing.try_control() {
@@ -300,10 +325,9 @@ pub unsafe extern "system" fn process(
     } else {
         return;
     }
-    let apo_config = object.config.load();
     let reset = object.reset_requested.swap(false, Ordering::Relaxed);
     let buffer = unsafe { core::slice::from_raw_parts_mut(destination, bytes) };
-    let effects_processed = session.process(buffer, &apo_config, reset);
+    let effects_processed = session.process(buffer, reset);
     let mut output_flags = input.u32BufferFlags;
     if effects_processed {
         // The DSP materializes every frame, including startup padding and mute.
