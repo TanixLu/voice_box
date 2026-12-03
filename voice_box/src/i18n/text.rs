@@ -184,7 +184,7 @@ catalog! {
     ConfirmRemoveEffect => ("Confirm effect removal", "确认删除效果");
     ConfirmRemoveEffectHint => ("Click again to remove the effect from the chain. Click elsewhere or press Esc to cancel.", "再次点击确认从处理链删除效果；点击其他位置或按 Esc 取消。");
     EffectSettings => ("Effect settings", "效果设置");
-    MuteMicrophone => ("Mute microphone", "屏蔽麦克风声音");
+    MuteMicrophone => ("Mute microphone during playback", "播放时屏蔽麦克风声音");
     MuteMicrophoneHint => ("Mute microphone audio while sounds are playing. The microphone resumes when playback ends.", "只在播放音效时屏蔽麦克风声音，音效结束后恢复收音。");
     ReorderEffect => ("Drag to change the processing order", "拖动以改变处理顺序");
     EffectStrength => ("Strength", "强度");
@@ -192,8 +192,6 @@ catalog! {
     EqBell => ("Bell", "峰值");
     EqHighPass => ("High-pass", "高通");
     LimiterCeiling => ("Ceiling", "上限");
-    LimiterRelease => ("Release", "释放时间");
-    LimiterReleaseHint => ("How quickly the limiter restores volume after a peak. Shorter times recover faster.", "峰值过去后，限幅器恢复音量的速度。时间越短，恢复越快。");
     Mute => ("Mute", "静音");
     SaveChanges => ("Save settings", "保存设置");
     UndoChanges => ("Undo changes", "撤销修改");

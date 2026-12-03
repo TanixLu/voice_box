@@ -111,14 +111,8 @@ impl ApoConfig {
                         "invalid EQ parameters"
                     );
                 }
-                Effect::Limiter {
-                    ceiling_db,
-                    release_ms,
-                } => {
-                    anyhow::ensure!(
-                        (-30..=0).contains(&ceiling_db) && (10..=500).contains(&release_ms),
-                        "invalid limiter parameters"
-                    );
+                Effect::Limiter { ceiling_db } => {
+                    anyhow::ensure!((-30..=0).contains(&ceiling_db), "invalid limiter ceiling");
                 }
                 Effect::Gain { .. } => {}
             }
@@ -204,7 +198,6 @@ pub enum Effect {
     },
     Limiter {
         ceiling_db: i8,
-        release_ms: u16,
     },
 }
 

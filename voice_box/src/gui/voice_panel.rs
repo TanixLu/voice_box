@@ -214,10 +214,7 @@ impl VoicePanel {
                         Effect::SoundMix {
                             mute_microphone: false,
                         },
-                        Effect::Limiter {
-                            ceiling_db: -1,
-                            release_ms: 80,
-                        },
+                        Effect::Limiter { ceiling_db: -1 },
                     ] {
                         let unique =
                             matches!(effect, Effect::Denoise { .. } | Effect::SoundMix { .. });
@@ -497,7 +494,7 @@ fn effect_row(
             }
         };
         let remove = icon_button(ui, true, icon);
-        let open_settings = matches!(card.effect, Effect::Eq { .. } | Effect::Limiter { .. })
+        let open_settings = matches!(card.effect, Effect::Eq { .. })
             && icon_button(ui, true, ButtonIcon::EffectSettings).clicked();
         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.shrink_clip_rect(ui.max_rect());
@@ -628,7 +625,7 @@ fn effect_controls(ui: &mut egui::Ui, effect: &mut Effect) {
             ui.checkbox(mute_microphone, Text::MuteMicrophone.text())
                 .on_hover_text(Text::MuteMicrophoneHint.text());
         }
-        Effect::Limiter { ceiling_db, .. } => {
+        Effect::Limiter { ceiling_db } => {
             ui.add(egui::Slider::new(ceiling_db, -30..=0).suffix(" dB"))
                 .on_hover_text(Text::LimiterCeiling.text());
         }
@@ -636,49 +633,40 @@ fn effect_controls(ui: &mut egui::Ui, effect: &mut Effect) {
 }
 
 fn effect_settings(ui: &mut egui::Ui, effect: &mut Effect) {
-    match effect {
-        Effect::Eq {
-            mode,
-            gain_db,
-            q_hundredths,
-            ..
-        } => {
-            egui::ComboBox::from_id_salt("eq_mode")
-                .selected_text(match mode {
-                    EqMode::Bell => Text::EqBell.text(),
-                    EqMode::HighPass => Text::EqHighPass.text(),
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(mode, EqMode::Bell, Text::EqBell.text());
-                    ui.selectable_value(mode, EqMode::HighPass, Text::EqHighPass.text());
-                });
-            if *mode == EqMode::Bell {
-                ui.add(
-                    egui::Slider::new(gain_db, -24..=24)
-                        .text(Text::EffectGain.text())
-                        .suffix(" dB"),
-                );
-            }
-            let mut q = f64::from(*q_hundredths) / 100.0;
-            if ui
-                .add(
-                    egui::Slider::new(&mut q, 0.25..=10.0)
-                        .text("Q")
-                        .fixed_decimals(2),
-                )
-                .changed()
-            {
-                *q_hundredths = (q * 100.0).round() as u16;
-            }
-        }
-        Effect::Limiter { release_ms, .. } => {
-            ui.add(
-                egui::Slider::new(release_ms, 10..=500)
-                    .text(Text::LimiterRelease.text())
-                    .suffix(" ms"),
-            )
-            .on_hover_text(Text::LimiterReleaseHint.text());
-        }
-        _ => {}
+    let Effect::Eq {
+        mode,
+        gain_db,
+        q_hundredths,
+        ..
+    } = effect
+    else {
+        return;
+    };
+    egui::ComboBox::from_id_salt("eq_mode")
+        .selected_text(match mode {
+            EqMode::Bell => Text::EqBell.text(),
+            EqMode::HighPass => Text::EqHighPass.text(),
+        })
+        .show_ui(ui, |ui| {
+            ui.selectable_value(mode, EqMode::Bell, Text::EqBell.text());
+            ui.selectable_value(mode, EqMode::HighPass, Text::EqHighPass.text());
+        });
+    if *mode == EqMode::Bell {
+        ui.add(
+            egui::Slider::new(gain_db, -24..=24)
+                .text(Text::EffectGain.text())
+                .suffix(" dB"),
+        );
+    }
+    let mut q = f64::from(*q_hundredths) / 100.0;
+    if ui
+        .add(
+            egui::Slider::new(&mut q, 0.25..=10.0)
+                .text("Q")
+                .fixed_decimals(2),
+        )
+        .changed()
+    {
+        *q_hundredths = (q * 100.0).round() as u16;
     }
 }

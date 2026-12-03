@@ -89,15 +89,9 @@ impl Module {
             Effect::SoundMix { mute_microphone } => {
                 Self::SoundMix(Ramp::new(f32::from(!mute_microphone), ramp_frames))
             }
-            Effect::Limiter {
-                ceiling_db,
-                release_ms,
-            } => Self::Limiter(Limiter::new(
-                sample_rate,
-                ramp_frames,
-                ceiling_db,
-                release_ms,
-            )),
+            Effect::Limiter { ceiling_db } => {
+                Self::Limiter(Limiter::new(sample_rate, ramp_frames, ceiling_db))
+            }
         }
     }
 
@@ -121,14 +115,8 @@ impl Module {
             (Self::SoundMix(gain), Effect::SoundMix { mute_microphone }) => {
                 gain.set_target(f32::from(!mute_microphone));
             }
-            (
-                Self::Limiter(limiter),
-                Effect::Limiter {
-                    ceiling_db,
-                    release_ms,
-                },
-            ) => {
-                limiter.set_targets(ceiling_db, release_ms);
+            (Self::Limiter(limiter), Effect::Limiter { ceiling_db }) => {
+                limiter.set_ceiling(ceiling_db);
             }
             _ => debug_assert!(false, "parameter targets must match the prepared chain"),
         }

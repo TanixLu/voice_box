@@ -2,45 +2,34 @@
 
 use super::{Ramp, finite_sample};
 
+const RELEASE_SECONDS: f64 = 0.080;
+
 pub(super) struct Limiter {
     ceiling: Ramp,
-    release: Ramp,
+    release_coefficient: f32,
     gain: f32,
-    sample_rate: f64,
 }
 
 impl Limiter {
-    pub(super) fn new(
-        sample_rate: f64,
-        ramp_frames: usize,
-        ceiling_db: i8,
-        release_ms: u16,
-    ) -> Self {
-        let (ceiling, release) = Self::targets(sample_rate, ceiling_db, release_ms);
+    pub(super) fn new(sample_rate: f64, ramp_frames: usize, ceiling_db: i8) -> Self {
+        let release_coefficient = -(-1.0 / (sample_rate * RELEASE_SECONDS)).exp_m1() as f32;
         Self {
-            ceiling: Ramp::new(ceiling, ramp_frames),
-            release: Ramp::new(release, ramp_frames),
+            ceiling: Ramp::new(Self::ceiling_gain(ceiling_db), ramp_frames),
+            release_coefficient,
             gain: 1.0,
-            sample_rate,
         }
     }
 
-    fn targets(sample_rate: f64, ceiling_db: i8, release_ms: u16) -> (f32, f32) {
-        let ceiling = 10.0_f32.powf(f32::from(ceiling_db) / 20.0);
-        let time = f64::from(release_ms) / 1_000.0;
-        let release = -(-1.0 / (sample_rate * time)).exp_m1() as f32;
-        (ceiling, release)
+    fn ceiling_gain(ceiling_db: i8) -> f32 {
+        10.0_f32.powf(f32::from(ceiling_db) / 20.0)
     }
 
-    pub(super) fn set_targets(&mut self, ceiling_db: i8, release_ms: u16) {
-        let (ceiling, release) = Self::targets(self.sample_rate, ceiling_db, release_ms);
-        self.ceiling.set_target(ceiling);
-        self.release.set_target(release);
+    pub(super) fn set_ceiling(&mut self, ceiling_db: i8) {
+        self.ceiling.set_target(Self::ceiling_gain(ceiling_db));
     }
 
     pub(super) fn reset(&mut self) {
         self.ceiling.finish();
-        self.release.finish();
         self.gain = 1.0;
     }
 
@@ -51,8 +40,7 @@ impl Limiter {
             peak = peak.max(sample.abs());
         }
         let ceiling = self.ceiling.next();
-        let release = self.release.next();
-        let recovered = self.gain + (1.0 - self.gain) * release;
+        let recovered = self.gain + (1.0 - self.gain) * self.release_coefficient;
         self.gain = recovered.min(ceiling / peak.max(ceiling));
         for sample in samples {
             *sample = (*sample * self.gain).clamp(-ceiling, ceiling);
