@@ -16,6 +16,7 @@ impl ComGuard {
 }
 impl Drop for ComGuard {
     fn drop(&mut self) {
-        wasapi::deinitialize();
+        // Each guard balances one successful COM initialization on this thread.
+        unsafe { wasapi::deinitialize() };
     }
 }

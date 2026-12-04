@@ -47,7 +47,7 @@ pub fn capture(
     unsafe { client2.SetClientProperties(&properties) }
         .user_context(Text::RawCaptureUnavailable)?;
     let raw_format = unsafe { client.GetMixFormat()? };
-    let format = unsafe { WaveFormat::parse(&*raw_format) };
+    let format = unsafe { WaveFormat::parse(raw_format) };
     unsafe {
         CoTaskMemFree(Some(raw_format.cast()));
     }

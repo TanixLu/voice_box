@@ -35,19 +35,32 @@ impl Default for ApoConfig {
             effects: vec![
                 EffectCard {
                     enabled: false,
+                    effect: Effect::Gain { db: GainDb::new(0) },
+                },
+                EffectCard {
+                    enabled: false,
+                    effect: Effect::Eq {
+                        mode: EqMode::Bell,
+                        frequency_hz: 1_000,
+                        gain_db: 0,
+                        q_hundredths: 71,
+                    },
+                },
+                EffectCard {
+                    enabled: false,
                     effect: Effect::Denoise {
                         strength: NoiseReductionDb::new(24),
                     },
                 },
                 EffectCard {
                     enabled: true,
-                    effect: Effect::Gain { db: GainDb::new(0) },
-                },
-                EffectCard {
-                    enabled: true,
                     effect: Effect::SoundMix {
                         mute_microphone: false,
                     },
+                },
+                EffectCard {
+                    enabled: false,
+                    effect: Effect::Limiter { ceiling_db: -1 },
                 },
             ],
         }
