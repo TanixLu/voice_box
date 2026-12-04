@@ -19,6 +19,7 @@ egui = { workspace = true, features = ["serde"] }
 egui-winit.workspace = true
 lz4_flex.workspace = true
 num_enum.workspace = true
+realfft.workspace = true
 restart-manager.workspace = true
 rusqlite = { workspace = true, features = ["bundled"] }
 serde.workspace = true

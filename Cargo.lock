@@ -3577,6 +3577,7 @@ dependencies = [
  "image",
  "lz4_flex",
  "num_enum",
+ "realfft",
  "restart-manager",
  "resvg",
  "rusqlite",

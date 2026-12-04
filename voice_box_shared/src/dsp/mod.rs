@@ -14,6 +14,7 @@ mod sample;
 
 pub use self::{
     chain::{ParameterTargets, ProcessingChain, target_latency_hns},
+    eq::{EqResponse, eq_effective_frequency},
     rate_matcher::RateMatcher,
     resampler::{RandomAccessResampler, StreamingResampler},
     sample::{SampleFormat, finite_sample},
@@ -149,9 +150,36 @@ impl<C: DerefMut<Target = ProcessingChain>> AudioProcessor<C> {
     /// Decode once, feed both paths from the same input, and encode the one
     /// audible path. Playback is host-rate and read once by the caller.
     pub fn process(&mut self, buffer: &mut [u8], playback: Option<&[PcmFrame]>) {
+        self.process_buffer(buffer, playback, None, |_| {});
+    }
+
+    /// Observe a boundary in the active chain after `after_modules` enabled
+    /// modules. Observations pause during a chain switch.
+    pub fn process_with_tap(
+        &mut self,
+        buffer: &mut [u8],
+        playback: Option<&[PcmFrame]>,
+        after_modules: usize,
+        tap: impl FnMut(&[f32]),
+    ) {
+        self.process_buffer(buffer, playback, Some(after_modules), tap);
+    }
+
+    fn process_buffer(
+        &mut self,
+        buffer: &mut [u8],
+        playback: Option<&[PcmFrame]>,
+        tap_at: Option<usize>,
+        mut tap: impl FnMut(&[f32]),
+    ) {
         if self.current.is_none() {
             return;
         }
+        let tap_at = if self.transition.is_some() {
+            None
+        } else {
+            tap_at
+        };
         debug_assert!(buffer.len().is_multiple_of(self.frame_bytes));
         debug_assert!(playback.is_none_or(|sound| sound.len() == buffer.len() / self.frame_bytes));
         #[cfg(target_arch = "x86_64")]
@@ -165,20 +193,26 @@ impl<C: DerefMut<Target = ProcessingChain>> AudioProcessor<C> {
                 *value = self.format.decode(sample);
             }
             let playback = playback.map(|sound| sound[index]);
-            self.process_frame(samples, playback);
+            self.process_frame(samples, playback, tap_at, &mut tap);
             for (sample, &value) in frame.chunks_exact_mut(sample_bytes).zip(samples.iter()) {
                 self.format.encode(sample, value);
             }
         }
     }
 
-    fn process_frame(&mut self, samples: &mut [f32], playback: Option<PcmFrame>) {
+    fn process_frame(
+        &mut self,
+        samples: &mut [f32],
+        playback: Option<PcmFrame>,
+        tap_at: Option<usize>,
+        tap: &mut impl FnMut(&[f32]),
+    ) {
         let current = self
             .current
             .as_mut()
             .expect("processing requires an active DSP chain");
         let Some(transition) = &mut self.transition else {
-            current.process_frame(samples, playback);
+            current.process_frame_with_tap(samples, playback, tap_at, tap);
             return;
         };
 

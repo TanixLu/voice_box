@@ -1,18 +1,19 @@
 use std::mem;
 
 use voice_box_shared::apo_config::{
-    ApoConfig, Effect, EffectCard, EqMode, GainDb, MAX_EFFECT_CARDS, NoiseReductionDb,
+    ApoConfig, Effect, EffectCard, EqSettings, GainDb, MAX_EFFECT_CARDS, NoiseReductionDb,
 };
 
 use crate::{
     devices::Microphone,
     gui::{
         Busy,
+        eq_editor::{EqEditor, preset_name},
         widgets::{ButtonIcon, ICON_BUTTON_SIZE, hint, icon_button, trailing_button, warning},
     },
     i18n::{Details, Message, Text},
     task::{self, Task, Wake},
-    voice::{Activity, VoicePreview},
+    voice::{Activity, SPECTRUM_REFRESH, VoicePreview},
 };
 
 /// An operation clicked while drawing; the app applies it once the frame is drawn.
@@ -32,7 +33,7 @@ pub struct VoicePanel {
     saved: ApoConfig,
     undone: Option<ApoConfig>,
     pending_delete: Option<usize>,
-    editing_effect: Option<usize>,
+    editing_effect: Option<(usize, EqEditor)>,
     save: Option<Task<ApoConfig>>,
     save_error: Message,
     preview: VoicePreview,
@@ -105,9 +106,8 @@ impl VoicePanel {
     pub fn config_ui(&mut self, ui: &mut egui::Ui) -> Option<Command> {
         let mut command = None;
         let defaults = ApoConfig::default();
-        let busy = self.save.is_some() || self.editing_effect.is_some();
+        let busy = self.save.is_some();
         ui.add_enabled_ui(!busy, |ui| self.effects_ui(ui));
-        self.effect_settings_ui(ui.ctx());
         if self.config != self.saved {
             self.undone = None;
         }
@@ -150,7 +150,6 @@ impl VoicePanel {
                 self.effects_changed(ui.ctx());
             }
         });
-        self.preview.set_config(&self.config);
         if !self.save_error.is_empty() {
             warning(ui, &self.save_error.text());
         } else if self.config != self.saved {
@@ -165,9 +164,22 @@ impl VoicePanel {
         self.pending_delete = None;
     }
 
+    pub fn eq_window_open(&self) -> bool {
+        self.editing_effect.is_some()
+    }
+
+    pub fn focus_eq_window(&self, ctx: &egui::Context) {
+        if !ctx.embed_viewports() {
+            let viewport = eq_viewport_id();
+            ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Focus);
+        }
+    }
+
     fn effects_changed(&mut self, ctx: &egui::Context) {
         // A row can now display a different effect at the same index.
         self.cancel_delete();
+        self.editing_effect = None;
         if egui::DragAndDrop::has_payload_of_type::<DraggedEffect>(ctx) {
             egui::DragAndDrop::clear_payload(ctx);
         }
@@ -203,10 +215,7 @@ impl VoicePanel {
                     for effect in [
                         Effect::Gain { db: GainDb::new(0) },
                         Effect::Eq {
-                            mode: EqMode::Bell,
-                            frequency_hz: 1_000,
-                            gain_db: 0,
-                            q_hundredths: 71,
+                            settings: EqSettings::FLAT,
                         },
                         Effect::Denoise {
                             strength: NoiseReductionDb::new(24),
@@ -244,6 +253,17 @@ impl VoicePanel {
         for (index, card) in self.config.effects.iter_mut().enumerate() {
             let (rect, _) =
                 ui.allocate_exact_size(egui::vec2(width, ICON_BUTTON_SIZE), egui::Sense::hover());
+            if self
+                .editing_effect
+                .as_ref()
+                .is_some_and(|(current, _)| *current == index)
+            {
+                ui.painter().rect_filled(
+                    rect,
+                    4.0,
+                    ui.visuals().selection.bg_fill.gamma_multiply(0.23),
+                );
+            }
             let mut row = ui.new_child(
                 egui::UiBuilder::new()
                     .id_salt(index)
@@ -270,7 +290,7 @@ impl VoicePanel {
                 EffectRowAction::Delete => self.pending_delete = Some(index),
                 EffectRowAction::OpenSettings => {
                     self.cancel_delete();
-                    self.editing_effect = Some(index);
+                    self.editing_effect = Some((index, EqEditor::default()));
                 }
             }
             ui.ctx().request_repaint();
@@ -293,28 +313,67 @@ impl VoicePanel {
         }
     }
 
-    fn effect_settings_ui(&mut self, ctx: &egui::Context) {
-        let Some(index) = self.editing_effect else {
-            return;
-        };
-        let Some(card) = self.config.effects.get_mut(index) else {
-            self.editing_effect = None;
-            return;
-        };
-        let response = egui::Modal::new(egui::Id::unique(("effect_settings", index)))
-            .frame(egui::Frame::popup(&ctx.style_of(ctx.theme())).inner_margin(16))
-            .show(ctx, |ui| {
-                ui.heading(effect_name(card.effect).text());
-                ui.add_space(8.0);
-                effect_settings(ui, &mut card.effect);
-                ui.add_space(8.0);
-                if ui.button(Text::Done.text()).clicked() {
-                    ui.close();
-                }
-            });
-        if response.should_close() {
-            self.editing_effect = None;
+    pub fn eq_window_ui(&mut self, ctx: &egui::Context) {
+        let mut spectrum_card = None;
+        let mut close = false;
+        if let Some((index, editor)) = &mut self.editing_effect
+            && let Some(card) = self.config.effects.get_mut(*index)
+            && let Effect::Eq { settings } = &mut card.effect
+        {
+            let builder = egui::ViewportBuilder::default()
+                .with_title(format!("VoiceBox · {}", Text::EffectEq.text()))
+                .with_inner_size([700.0, 420.0])
+                .with_min_inner_size([460.0, 310.0])
+                .with_minimize_button(false)
+                .with_taskbar(false);
+            let sample_rate = self.preview.recording_sample_rate().unwrap_or(48_000);
+            let (visible, done) =
+                ctx.show_viewport_immediate(eq_viewport_id(), builder, |ui, class| {
+                    let embedded = class == egui::ViewportClass::EmbeddedWindow;
+                    if !embedded && ui.input(|input| input.viewport().close_requested()) {
+                        return (false, true);
+                    }
+                    let mut contents = |ui: &mut egui::Ui| {
+                        let done = ui
+                            .horizontal_wrapped(|ui| {
+                                trailing_button(ui, true, Text::Done.text()).clicked()
+                            })
+                            .inner;
+                        if done {
+                            return (false, true);
+                        }
+                        let ctx = ui.ctx().clone();
+                        let visible = editor.ui(ui, settings, sample_rate, |visible| {
+                            if visible
+                                && self.preview.activity() == Some(Activity::PlayingProcessed)
+                            {
+                                ctx.request_repaint_after(SPECTRUM_REFRESH);
+                                self.preview.spectrum()
+                            } else {
+                                None
+                            }
+                        });
+                        (visible, false)
+                    };
+                    if embedded {
+                        contents(ui)
+                    } else {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::central_panel(ui.style()).inner_margin(16))
+                            .show(ui, contents)
+                            .inner
+                    }
+                });
+            spectrum_card = visible.then_some(*index);
+            close = done;
+        } else if self.editing_effect.is_some() {
+            close = true;
         }
+        if close {
+            self.editing_effect = None;
+            ctx.request_repaint();
+        }
+        self.preview.set_config(&self.config, spectrum_card);
     }
 
     pub fn recording_ui(
@@ -418,6 +477,10 @@ impl VoicePanel {
         }
         command
     }
+}
+
+fn eq_viewport_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("voice_eq_editor")
 }
 
 struct DraggedEffect(usize);
@@ -613,13 +676,8 @@ fn effect_controls(ui: &mut egui::Ui, effect: &mut Effect) {
                 *strength = NoiseReductionDb::new(value);
             }
         }
-        Effect::Eq { frequency_hz, .. } => {
-            ui.add(
-                egui::Slider::new(frequency_hz, 20..=20_000)
-                    .logarithmic(true)
-                    .suffix(" Hz"),
-            )
-            .on_hover_text(Text::EffectFrequency.text());
+        Effect::Eq { settings } => {
+            ui.add(egui::Label::new(preset_name(*settings).text()).truncate());
         }
         Effect::SoundMix { mute_microphone } => {
             ui.checkbox(mute_microphone, Text::MuteMicrophone.text())
@@ -629,44 +687,5 @@ fn effect_controls(ui: &mut egui::Ui, effect: &mut Effect) {
             ui.add(egui::Slider::new(ceiling_db, -30..=0).suffix(" dB"))
                 .on_hover_text(Text::LimiterCeiling.text());
         }
-    }
-}
-
-fn effect_settings(ui: &mut egui::Ui, effect: &mut Effect) {
-    let Effect::Eq {
-        mode,
-        gain_db,
-        q_hundredths,
-        ..
-    } = effect
-    else {
-        return;
-    };
-    egui::ComboBox::from_id_salt("eq_mode")
-        .selected_text(match mode {
-            EqMode::Bell => Text::EqBell.text(),
-            EqMode::HighPass => Text::EqHighPass.text(),
-        })
-        .show_ui(ui, |ui| {
-            ui.selectable_value(mode, EqMode::Bell, Text::EqBell.text());
-            ui.selectable_value(mode, EqMode::HighPass, Text::EqHighPass.text());
-        });
-    if *mode == EqMode::Bell {
-        ui.add(
-            egui::Slider::new(gain_db, -24..=24)
-                .text(Text::EffectGain.text())
-                .suffix(" dB"),
-        );
-    }
-    let mut q = f64::from(*q_hundredths) / 100.0;
-    if ui
-        .add(
-            egui::Slider::new(&mut q, 0.25..=10.0)
-                .text("Q")
-                .fixed_decimals(2),
-        )
-        .changed()
-    {
-        *q_hundredths = (q * 100.0).round() as u16;
     }
 }

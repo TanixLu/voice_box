@@ -20,6 +20,7 @@
 
 mod app_dialogs;
 mod batch_rename_dialog;
+mod eq_editor;
 mod fonts;
 mod forwarding_panel;
 mod key_capture;
@@ -540,7 +541,7 @@ impl VoiceBoxApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(ui.style()).inner_margin(20))
             .show(ui, |ui| {
-                if busy.working || self.soundboard.capturing() {
+                if busy.working || self.soundboard.capturing() || self.voice.eq_window_open() {
                     ui.disable();
                 }
                 ui.horizontal(|ui| {
@@ -563,6 +564,10 @@ impl VoiceBoxApp {
             });
 
         let ctx = ui.ctx();
+        if self.voice.eq_window_open() && ctx.input(|input| input.focused) {
+            self.voice.focus_eq_window(ctx);
+        }
+        self.voice.eq_window_ui(ctx);
         self.licenses_ui(ctx);
         if let Some(soundboard) = self
             .soundboard
@@ -609,7 +614,15 @@ impl eframe::App for VoiceBoxApp {
             }
         }
         let exiting = matches!(self.lifecycle, Lifecycle::Exiting);
-        close_to_tray(ctx, exiting, self.tray.available());
+        if !exiting
+            && self.voice.eq_window_open()
+            && ctx.input(|input| input.viewport().close_requested())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.voice.focus_eq_window(ctx);
+        } else {
+            close_to_tray(ctx, exiting, self.tray.available());
+        }
         self.tray.set_exit_enabled(!self.interaction_blocked());
         // Only cross-panel conditions; the soundboard panel adds its own.
         let shortcuts_enabled = !self.busy(Some(Part::Soundboard)).any()

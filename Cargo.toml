@@ -24,6 +24,7 @@ lz4_flex = { version = "0.14.2", default-features = false, features = [
     "checked-decode",
 ] }
 num_enum = "0.7.6"
+realfft = "3.5.1"
 restart-manager = "0.1.0"
 resvg = { version = "0.50.0", default-features = false }
 rubato = { version = "5.1.0", default-features = false }

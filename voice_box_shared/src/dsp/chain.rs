@@ -59,7 +59,7 @@ pub fn target_latency_hns(sample_rate: f64, config: &ApoConfig) -> i64 {
 enum Module {
     Gain(Ramp),
     Denoise(Enhancement),
-    Eq(Eq),
+    Eq(Box<Eq>),
     SoundMix(Ramp),
     Limiter(Limiter),
 }
@@ -72,20 +72,12 @@ impl Module {
             Effect::Denoise { strength } => {
                 Self::Denoise(Enhancement::new(sample_rate, channels, model, strength))
             }
-            Effect::Eq {
-                mode,
-                frequency_hz,
-                gain_db,
-                q_hundredths,
-            } => Self::Eq(Eq::new(
-                mode,
+            Effect::Eq { settings } => Self::Eq(Box::new(Eq::new(
+                settings,
                 sample_rate,
                 channels,
                 ramp_frames,
-                frequency_hz,
-                gain_db,
-                q_hundredths,
-            )),
+            ))),
             Effect::SoundMix { mute_microphone } => {
                 Self::SoundMix(Ramp::new(f32::from(!mute_microphone), ramp_frames))
             }
@@ -101,17 +93,7 @@ impl Module {
             (Self::Denoise(denoiser), Effect::Denoise { strength }) => {
                 denoiser.set_strength(strength)
             }
-            (
-                Self::Eq(eq),
-                Effect::Eq {
-                    frequency_hz,
-                    gain_db,
-                    q_hundredths,
-                    ..
-                },
-            ) => {
-                eq.set_targets(frequency_hz, gain_db, q_hundredths);
-            }
+            (Self::Eq(eq), Effect::Eq { settings }) => eq.set_targets(settings),
             (Self::SoundMix(gain), Effect::SoundMix { mute_microphone }) => {
                 gain.set_target(f32::from(!mute_microphone));
             }
@@ -202,9 +184,59 @@ impl ProcessingChain {
     }
 
     pub(super) fn process_frame(&mut self, samples: &mut [f32], playback: Option<PcmFrame>) {
-        for module in &mut self.modules {
+        self.process_frame_with_tap(samples, playback, None, &mut |_| {});
+    }
+
+    pub(super) fn process_frame_with_tap(
+        &mut self,
+        samples: &mut [f32],
+        playback: Option<PcmFrame>,
+        tap_at: Option<usize>,
+        tap: &mut impl FnMut(&[f32]),
+    ) {
+        let boundary = tap_at.unwrap_or(self.modules.len());
+        let (before, after) = self.modules.split_at_mut(boundary);
+        for module in before {
+            module.process_frame(samples, playback);
+        }
+        if tap_at.is_some() {
+            tap(samples);
+        }
+        for module in after {
             module.process_frame(samples, playback);
         }
         self.warmup_remaining = self.warmup_remaining.saturating_sub(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{apo_config::EqSettings, dsp::AudioProcessor};
+
+    #[test]
+    fn spectrum_taps_the_equalized_signal_before_the_next_module() {
+        let mut settings = EqSettings::FLAT;
+        settings.bands[0].enabled = true;
+        let chain = ProcessingChain {
+            modules: vec![
+                Module::Eq(Box::new(Eq::new(settings, 16_000.0, 2, 320))),
+                Module::Limiter(Limiter::new(16_000.0, 320, -12)),
+            ],
+            warmup_frames: 0,
+            warmup_remaining: 0,
+        };
+        let format = super::super::SampleFormat::Float32;
+        let mut processor = AudioProcessor::new(format, 2, 16_000.0, Some(Box::new(chain)));
+        let mut bytes = [0; 8];
+        format.encode(&mut bytes[..4], 1.0);
+        format.encode(&mut bytes[4..], -1.0);
+        let mut tapped = [0.0; 2];
+        processor.process_with_tap(&mut bytes, None, 1, |samples| {
+            tapped.copy_from_slice(samples)
+        });
+        assert!(tapped[0] > 0.9 && tapped[0] < 1.0);
+        assert_eq!(tapped[1], -tapped[0]);
+        assert!(format.decode(&bytes[..4]) < 0.3);
     }
 }

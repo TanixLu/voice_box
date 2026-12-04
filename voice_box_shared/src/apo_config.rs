@@ -40,10 +40,7 @@ impl Default for ApoConfig {
                 EffectCard {
                     enabled: false,
                     effect: Effect::Eq {
-                        mode: EqMode::Bell,
-                        frequency_hz: 1_000,
-                        gain_db: 0,
-                        q_hundredths: 71,
+                        settings: EqSettings::FLAT,
                     },
                 },
                 EffectCard {
@@ -111,16 +108,13 @@ impl ApoConfig {
                     anyhow::ensure!(!sound_mix_seen, "duplicate sound mix");
                     sound_mix_seen = true;
                 }
-                Effect::Eq {
-                    frequency_hz,
-                    gain_db,
-                    q_hundredths,
-                    ..
-                } => {
+                Effect::Eq { settings } => {
                     anyhow::ensure!(
-                        (20..=20_000).contains(&frequency_hz)
-                            && (-24..=24).contains(&gain_db)
-                            && (25..=1000).contains(&q_hundredths),
+                        settings.bands.iter().all(|band| {
+                            EqBand::FREQUENCY_RANGE.contains(&band.frequency_hz)
+                                && EqBand::GAIN_RANGE.contains(&band.gain_tenths_db)
+                                && EqBand::Q_RANGE.contains(&band.q_hundredths)
+                        }),
                         "invalid EQ parameters"
                     );
                 }
@@ -194,44 +188,91 @@ pub struct EffectCard {
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Effect {
-    Gain {
-        db: GainDb,
-    },
-    Denoise {
-        strength: NoiseReductionDb,
-    },
-    Eq {
-        mode: EqMode,
-        frequency_hz: u16,
-        gain_db: i8,
-        q_hundredths: u16,
-    },
-    SoundMix {
-        mute_microphone: bool,
-    },
-    Limiter {
-        ceiling_db: i8,
-    },
+    Gain { db: GainDb },
+    Denoise { strength: NoiseReductionDb },
+    Eq { settings: EqSettings },
+    SoundMix { mute_microphone: bool },
+    Limiter { ceiling_db: i8 },
 }
 
 impl Effect {
     fn can_update_in_place(self, target: Self) -> bool {
-        match (self, target) {
+        matches!(
+            (self, target),
             (Self::Gain { .. }, Self::Gain { .. })
-            | (Self::Denoise { .. }, Self::Denoise { .. })
-            | (Self::SoundMix { .. }, Self::SoundMix { .. })
-            | (Self::Limiter { .. }, Self::Limiter { .. }) => true,
-            (Self::Eq { mode: old, .. }, Self::Eq { mode: new, .. }) => old == new,
-            _ => false,
+                | (Self::Denoise { .. }, Self::Denoise { .. })
+                | (Self::Eq { .. }, Self::Eq { .. })
+                | (Self::SoundMix { .. }, Self::SoundMix { .. })
+                | (Self::Limiter { .. }, Self::Limiter { .. })
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EqBandKind {
+    LowCut,
+    LowShelf,
+    Bell,
+    HighShelf,
+    HighCut,
+}
+
+impl EqBandKind {
+    pub const ALL: [Self; 7] = [
+        Self::LowCut,
+        Self::LowShelf,
+        Self::Bell,
+        Self::Bell,
+        Self::Bell,
+        Self::HighShelf,
+        Self::HighCut,
+    ];
+
+    pub fn is_cut(self) -> bool {
+        matches!(self, Self::LowCut | Self::HighCut)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EqBand {
+    pub enabled: bool,
+    pub frequency_hz: u16,
+    pub gain_tenths_db: i16,
+    pub q_hundredths: u16,
+}
+
+impl EqBand {
+    pub const FREQUENCY_RANGE: std::ops::RangeInclusive<u16> = 20..=20_000;
+    pub const GAIN_RANGE: std::ops::RangeInclusive<i16> = -240..=240;
+    pub const Q_RANGE: std::ops::RangeInclusive<u16> = 25..=1000;
+
+    const fn new(frequency_hz: u16, q_hundredths: u16) -> Self {
+        Self {
+            enabled: false,
+            frequency_hz,
+            gain_tenths_db: 0,
+            q_hundredths,
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EqMode {
-    Bell,
-    HighPass,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EqSettings {
+    pub bands: [EqBand; EqBandKind::ALL.len()],
+}
+
+impl EqSettings {
+    pub const FLAT: Self = Self {
+        bands: [
+            EqBand::new(80, 71),
+            EqBand::new(150, 71),
+            EqBand::new(320, 100),
+            EqBand::new(1_200, 100),
+            EqBand::new(3_200, 100),
+            EqBand::new(8_000, 71),
+            EqBand::new(16_000, 71),
+        ],
+    };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,5 +342,30 @@ impl GainDb {
         } else {
             10.0_f32.powf(self.0 as f32 / 20.0)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seven_band_settings_round_trip_and_update_in_place() {
+        let mut original = ApoConfig::default();
+        original.effects[1].enabled = true;
+        let mut edited = original.clone();
+        let Effect::Eq { settings } = &mut edited.effects[1].effect else {
+            panic!("default EQ card");
+        };
+        settings.bands[0].enabled = true;
+        settings.bands[3].gain_tenths_db = -25;
+        assert_eq!(
+            original.processing_change(&edited),
+            ProcessingChange::UpdateParameters
+        );
+        edited.validate().unwrap();
+        let text = serde_json::to_string(&edited).unwrap();
+        let decoded: ApoConfig = serde_json::from_str(&text).unwrap();
+        assert!(decoded == edited);
     }
 }
