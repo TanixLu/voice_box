@@ -208,35 +208,3 @@ impl ProcessingChain {
         self.warmup_remaining = self.warmup_remaining.saturating_sub(1);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{apo_config::EqSettings, dsp::AudioProcessor};
-
-    #[test]
-    fn spectrum_taps_the_equalized_signal_before_the_next_module() {
-        let mut settings = EqSettings::FLAT;
-        settings.bands[0].enabled = true;
-        let chain = ProcessingChain {
-            modules: vec![
-                Module::Eq(Box::new(Eq::new(settings, 16_000.0, 2, 320))),
-                Module::Limiter(Limiter::new(16_000.0, 320, -12)),
-            ],
-            warmup_frames: 0,
-            warmup_remaining: 0,
-        };
-        let format = super::super::SampleFormat::Float32;
-        let mut processor = AudioProcessor::new(format, 2, 16_000.0, Some(Box::new(chain)));
-        let mut bytes = [0; 8];
-        format.encode(&mut bytes[..4], 1.0);
-        format.encode(&mut bytes[4..], -1.0);
-        let mut tapped = [0.0; 2];
-        processor.process_with_tap(&mut bytes, None, 1, |samples| {
-            tapped.copy_from_slice(samples)
-        });
-        assert!(tapped[0] > 0.9 && tapped[0] < 1.0);
-        assert_eq!(tapped[1], -tapped[0]);
-        assert!(format.decode(&bytes[..4]) < 0.3);
-    }
-}

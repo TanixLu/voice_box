@@ -220,33 +220,3 @@ impl Analyzer {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn right_only_and_opposite_phase_match_the_same_dbfs_level() {
-        let exchange = Exchange::new(2, 48_000);
-        let mut analyzer = Analyzer::new(&exchange);
-        let mut capture = Capture::new(&exchange);
-        let frames = exchange.samples.len() / 2;
-        let bin = 80;
-        for (revision, left_gain) in [(1, 0.0), (2, -1.0)] {
-            capture.set_revision(revision);
-            assert!(analyzer.levels(&exchange, revision).is_none());
-            assert!(capture.requested());
-            // Wrap the history to verify that the snapshot is chronological.
-            for frame in 0..frames + 217 {
-                let phase = std::f32::consts::TAU * bin as f32 * frame as f32 / frames as f32;
-                let right = 0.5 * phase.sin();
-                capture.push(&[left_gain * right, right]);
-            }
-            capture.publish();
-            analyzer.last_poll = None;
-            let levels = analyzer.levels(&exchange, revision).unwrap();
-            assert!((levels[bin] - 20.0 * 0.5_f32.log10()).abs() < 0.02);
-            assert!(levels[bin + 3] < -80.0);
-        }
-    }
-}

@@ -32,6 +32,7 @@ impl VoiceBoxApp {
                     .add_enabled(!busy.any(), egui::Button::new(Text::Uninstall.text()))
                     .clicked()
                 {
+                    self.voice.close_eq_window(ctx);
                     self.startup = Startup::Unsynced;
                     let task = Task::spawn("VoiceBoxUninstall", &self.wake, uninstall::run);
                     self.lifecycle = Lifecycle::Uninstalling(task);

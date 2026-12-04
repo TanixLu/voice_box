@@ -27,14 +27,22 @@ pub enum Command {
     Stop,
 }
 
+#[derive(Clone)]
+struct EffectsDraft {
+    config: ApoConfig,
+    // UI identities in effect order, carried through the saved and undone snapshots.
+    ids: Vec<usize>,
+}
+
 pub struct VoicePanel {
     wake: Wake,
-    config: ApoConfig,
-    saved: ApoConfig,
-    undone: Option<ApoConfig>,
+    draft: EffectsDraft,
+    saved: EffectsDraft,
+    undone: Option<EffectsDraft>,
+    next_effect_id: usize,
     pending_delete: Option<usize>,
     editing_effect: Option<(usize, EqEditor)>,
-    save: Option<Task<ApoConfig>>,
+    save: Option<Task<EffectsDraft>>,
     save_error: Message,
     preview: VoicePreview,
     preview_error: Message,
@@ -42,12 +50,18 @@ pub struct VoicePanel {
 
 impl VoicePanel {
     pub fn new(config: ApoConfig, wake: Wake) -> Self {
+        let next_effect_id = config.effects.len();
+        let draft = EffectsDraft {
+            config,
+            ids: (0..next_effect_id).collect(),
+        };
         Self {
             preview: VoicePreview::new(wake.clone()),
             wake,
-            saved: config.clone(),
+            saved: draft.clone(),
             undone: None,
-            config,
+            next_effect_id,
+            draft,
             pending_delete: None,
             editing_effect: None,
             save: None,
@@ -63,7 +77,7 @@ impl VoicePanel {
     }
     pub fn poll(&mut self) {
         match task::take_finished(&mut self.save) {
-            Some(Ok(config)) => self.saved = config,
+            Some(Ok(draft)) => self.saved = draft,
             Some(Err(error)) => {
                 self.save_error = Message::OperationFailed {
                     error: Details::new(error),
@@ -80,14 +94,14 @@ impl VoicePanel {
     pub fn apply(&mut self, command: Command) {
         match command {
             Command::Save => {
-                let config = self.config.clone();
+                let draft = self.draft.clone();
                 self.save_error.clear();
                 self.save = Some(Task::spawn(
                     "VoiceBoxApoConfigSave",
                     &self.wake,
                     move || {
-                        config.save()?;
-                        Ok(config)
+                        draft.config.save()?;
+                        Ok(draft)
                     },
                 ));
             }
@@ -108,11 +122,11 @@ impl VoicePanel {
         let defaults = ApoConfig::default();
         let busy = self.save.is_some();
         ui.add_enabled_ui(!busy, |ui| self.effects_ui(ui));
-        if self.config != self.saved {
+        let dirty = self.draft.config != self.saved.config;
+        if dirty {
             self.undone = None;
         }
         ui.horizontal_wrapped(|ui| {
-            let dirty = self.config != self.saved;
             if ui
                 .add_enabled(!busy && dirty, egui::Button::new(Text::SaveChanges.text()))
                 .clicked()
@@ -132,27 +146,26 @@ impl VoicePanel {
                 .clicked()
             {
                 if let Some(undone) = self.undone.take() {
-                    self.config = undone;
+                    self.draft = undone;
                 } else {
-                    self.undone = Some(mem::replace(&mut self.config, self.saved.clone()));
+                    self.undone = Some(mem::replace(&mut self.draft, self.saved.clone()));
                 }
                 self.effects_changed(ui.ctx());
             }
             if trailing_button(
                 ui,
-                !busy && self.config != defaults,
+                !busy && self.draft.config != defaults,
                 Text::RestoreDefaults.text(),
             )
             .clicked()
             {
-                self.config = defaults;
-                self.undone = None;
+                self.restore_defaults(defaults);
                 self.effects_changed(ui.ctx());
             }
         });
         if !self.save_error.is_empty() {
             warning(ui, &self.save_error.text());
-        } else if self.config != self.saved {
+        } else if self.draft.config != self.saved.config {
             warning(ui, Text::UnsavedVoiceConfig.text());
         } else {
             hint(ui, Text::VoiceConfigSaved.text());
@@ -160,26 +173,44 @@ impl VoicePanel {
         command
     }
 
+    fn restore_defaults(&mut self, config: ApoConfig) {
+        // Reset the EQ being edited into the default EQ slot, or reuse the first EQ.
+        let retained_eq = self.editing_effect.as_ref().map(|(id, _)| *id).or_else(|| {
+            self.draft
+                .config
+                .effects
+                .iter()
+                .zip(&self.draft.ids)
+                .find_map(|(card, &id)| matches!(card.effect, Effect::Eq { .. }).then_some(id))
+        });
+        let first_id = self.next_effect_id;
+        self.next_effect_id += config.effects.len();
+        let mut ids: Vec<_> = (first_id..self.next_effect_id).collect();
+        if let Some(id) = retained_eq
+            && let Some(index) = config
+                .effects
+                .iter()
+                .position(|card| matches!(card.effect, Effect::Eq { .. }))
+        {
+            ids[index] = id;
+        }
+        self.draft = EffectsDraft { config, ids };
+        self.undone = None;
+    }
+
     pub fn cancel_delete(&mut self) {
         self.pending_delete = None;
     }
 
-    pub fn eq_window_open(&self) -> bool {
-        self.editing_effect.is_some()
-    }
-
-    pub fn focus_eq_window(&self, ctx: &egui::Context) {
-        if !ctx.embed_viewports() {
-            let viewport = eq_viewport_id();
-            ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Focus);
+    pub fn close_eq_window(&mut self, ctx: &egui::Context) {
+        if self.editing_effect.take().is_some() {
+            ctx.request_repaint();
         }
+        self.preview.set_config(&self.draft.config, None);
     }
 
     fn effects_changed(&mut self, ctx: &egui::Context) {
-        // A row can now display a different effect at the same index.
         self.cancel_delete();
-        self.editing_effect = None;
         if egui::DragAndDrop::has_payload_of_type::<DraggedEffect>(ctx) {
             egui::DragAndDrop::clear_payload(ctx);
         }
@@ -202,7 +233,7 @@ impl VoicePanel {
         {
             self.cancel_delete();
         }
-        let full = self.config.effects.len() >= MAX_EFFECT_CARDS;
+        let full = self.draft.config.effects.len() >= MAX_EFFECT_CARDS;
         let mut added = None;
         ui.horizontal(|ui| {
             ui.strong(Text::SoundProcessingChain.text());
@@ -228,7 +259,7 @@ impl VoicePanel {
                         let unique =
                             matches!(effect, Effect::Denoise { .. } | Effect::SoundMix { .. });
                         let exists = unique
-                            && self.config.effects.iter().any(|card| {
+                            && self.draft.config.effects.iter().any(|card| {
                                 mem::discriminant(&card.effect) == mem::discriminant(&effect)
                             });
                         if ui
@@ -243,20 +274,27 @@ impl VoicePanel {
             });
         });
 
-        let count = self.config.effects.len();
+        let count = self.draft.config.effects.len();
         let origin = ui.next_widget_position();
         let width = ui.available_width();
         let spacing = ui.spacing().item_spacing.y;
         let row_step = ICON_BUTTON_SIZE + spacing;
         let can_reorder = ui.is_enabled() && count > 1;
         let mut row_action = None;
-        for (index, card) in self.config.effects.iter_mut().enumerate() {
+        for (index, (card, &id)) in self
+            .draft
+            .config
+            .effects
+            .iter_mut()
+            .zip(&self.draft.ids)
+            .enumerate()
+        {
             let (rect, _) =
                 ui.allocate_exact_size(egui::vec2(width, ICON_BUTTON_SIZE), egui::Sense::hover());
             if self
                 .editing_effect
                 .as_ref()
-                .is_some_and(|(current, _)| *current == index)
+                .is_some_and(|(current, _)| *current == id)
             {
                 ui.painter().rect_filled(
                     rect,
@@ -266,7 +304,7 @@ impl VoicePanel {
             }
             let mut row = ui.new_child(
                 egui::UiBuilder::new()
-                    .id_salt(index)
+                    .id_salt(id)
                     .max_rect(rect)
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
             );
@@ -284,20 +322,30 @@ impl VoicePanel {
         if let Some((index, action)) = row_action {
             match action {
                 EffectRowAction::Delete if self.pending_delete == Some(index) => {
-                    self.config.effects.remove(index);
+                    self.draft.config.effects.remove(index);
+                    self.draft.ids.remove(index);
                     self.effects_changed(ui.ctx());
                 }
                 EffectRowAction::Delete => self.pending_delete = Some(index),
                 EffectRowAction::OpenSettings => {
                     self.cancel_delete();
-                    self.editing_effect = Some((index, EqEditor::default()));
+                    let id = self.draft.ids[index];
+                    if self.editing_effect.as_ref().map(|(current, _)| *current) != Some(id) {
+                        self.editing_effect = Some((id, EqEditor::default()));
+                    }
+                    if !ui.ctx().embed_viewports() {
+                        ui.ctx()
+                            .send_viewport_cmd_to(eq_viewport_id(), egui::ViewportCommand::Focus);
+                    }
                 }
             }
             ui.ctx().request_repaint();
         } else if can_reorder && let Some((from, to)) = effect_drop(ui, rows_rect, row_step, count)
         {
-            let card = self.config.effects.remove(from);
-            self.config.effects.insert(to, card);
+            let card = self.draft.config.effects.remove(from);
+            let id = self.draft.ids.remove(from);
+            self.draft.config.effects.insert(to, card);
+            self.draft.ids.insert(to, id);
             self.effects_changed(ui.ctx());
         } else if self.pending_delete.is_some() && ui.input(|input| input.pointer.any_click()) {
             self.cancel_delete();
@@ -305,19 +353,20 @@ impl VoicePanel {
         }
 
         if let Some(effect) = added {
-            self.config.effects.push(EffectCard {
+            self.draft.config.effects.push(EffectCard {
                 enabled: true,
                 effect,
             });
+            self.draft.ids.push(self.next_effect_id);
+            self.next_effect_id += 1;
             self.effects_changed(ui.ctx());
         }
     }
 
     pub fn eq_window_ui(&mut self, ctx: &egui::Context) {
-        let mut spectrum_card = None;
-        let mut close = false;
-        if let Some((index, editor)) = &mut self.editing_effect
-            && let Some(card) = self.config.effects.get_mut(*index)
+        if let Some((id, editor)) = &mut self.editing_effect
+            && let Some(index) = self.draft.ids.iter().position(|current| current == id)
+            && let Some(card) = self.draft.config.effects.get_mut(index)
             && let Effect::Eq { settings } = &mut card.effect
         {
             let builder = egui::ViewportBuilder::default()
@@ -327,53 +376,47 @@ impl VoicePanel {
                 .with_minimize_button(false)
                 .with_taskbar(false);
             let sample_rate = self.preview.recording_sample_rate().unwrap_or(48_000);
-            let (visible, done) =
-                ctx.show_viewport_immediate(eq_viewport_id(), builder, |ui, class| {
-                    let embedded = class == egui::ViewportClass::EmbeddedWindow;
-                    if !embedded && ui.input(|input| input.viewport().close_requested()) {
-                        return (false, true);
-                    }
-                    let mut contents = |ui: &mut egui::Ui| {
-                        let done = ui
-                            .horizontal_wrapped(|ui| {
-                                trailing_button(ui, true, Text::Done.text()).clicked()
-                            })
-                            .inner;
-                        if done {
-                            return (false, true);
-                        }
-                        let ctx = ui.ctx().clone();
-                        let visible = editor.ui(ui, settings, sample_rate, |visible| {
-                            if visible
-                                && self.preview.activity() == Some(Activity::PlayingProcessed)
-                            {
-                                ctx.request_repaint_after(SPECTRUM_REFRESH);
-                                self.preview.spectrum()
-                            } else {
-                                None
-                            }
-                        });
-                        (visible, false)
-                    };
-                    if embedded {
-                        contents(ui)
+            let previous_settings = *settings;
+            let mut contents = |ui: &mut egui::Ui| {
+                let ctx = ui.ctx().clone();
+                editor.ui(ui, settings, sample_rate, |visible| {
+                    if visible && self.preview.activity() == Some(Activity::PlayingProcessed) {
+                        ctx.request_repaint_after(SPECTRUM_REFRESH);
+                        self.preview.spectrum()
                     } else {
-                        egui::CentralPanel::default()
-                            .frame(egui::Frame::central_panel(ui.style()).inner_margin(16))
-                            .show(ui, contents)
-                            .inner
+                        None
                     }
-                });
-            spectrum_card = visible.then_some(*index);
-            close = done;
-        } else if self.editing_effect.is_some() {
-            close = true;
+                })
+            };
+            let viewport = eq_viewport_id();
+            let mut open = true;
+            let visible = if ctx.embed_viewports() {
+                egui::Window::from_viewport(viewport, builder)
+                    .open(&mut open)
+                    .collapsible(false)
+                    .show(ctx, contents)
+                    .and_then(|response| response.inner)
+                    .unwrap_or(false)
+            } else {
+                ctx.show_viewport_immediate(viewport, builder, |ui, _| {
+                    open = !ui.input(|input| input.viewport().close_requested());
+                    open && egui::CentralPanel::default()
+                        .frame(egui::Frame::central_panel(ui.style()).inner_margin(16))
+                        .show(ui, &mut contents)
+                        .inner
+                })
+            };
+            if *settings != previous_settings {
+                self.undone = None;
+                ctx.request_repaint();
+            }
+            if open {
+                let spectrum_card = visible.then_some(index);
+                self.preview.set_config(&self.draft.config, spectrum_card);
+                return;
+            }
         }
-        if close {
-            self.editing_effect = None;
-            ctx.request_repaint();
-        }
-        self.preview.set_config(&self.config, spectrum_card);
+        self.close_eq_window(ctx);
     }
 
     pub fn recording_ui(

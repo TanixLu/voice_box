@@ -94,15 +94,6 @@ fn main_window(cc: &eframe::CreationContext<'_>) -> anyhow::Result<HWND> {
     Ok(HWND(handle.hwnd.get() as _))
 }
 
-fn close_to_tray(ctx: &egui::Context, exiting: bool, tray_available: bool) {
-    if !exiting && ctx.input(|input| input.viewport().close_requested()) {
-        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        if tray_available {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        }
-    }
-}
-
 /// One framed group of the voice tab.
 fn section(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::group(ui.style())
@@ -269,6 +260,7 @@ impl VoiceBoxApp {
 
     fn exit(&mut self, ctx: &egui::Context) {
         self.lifecycle = Lifecycle::Exiting;
+        self.voice.close_eq_window(ctx);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
@@ -541,7 +533,7 @@ impl VoiceBoxApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(ui.style()).inner_margin(20))
             .show(ui, |ui| {
-                if busy.working || self.soundboard.capturing() || self.voice.eq_window_open() {
+                if busy.working || self.soundboard.capturing() {
                     ui.disable();
                 }
                 ui.horizontal(|ui| {
@@ -564,9 +556,6 @@ impl VoiceBoxApp {
             });
 
         let ctx = ui.ctx();
-        if self.voice.eq_window_open() && ctx.input(|input| input.focused) {
-            self.voice.focus_eq_window(ctx);
-        }
         self.voice.eq_window_ui(ctx);
         self.licenses_ui(ctx);
         if let Some(soundboard) = self
@@ -614,14 +603,14 @@ impl eframe::App for VoiceBoxApp {
             }
         }
         let exiting = matches!(self.lifecycle, Lifecycle::Exiting);
-        if !exiting
-            && self.voice.eq_window_open()
-            && ctx.input(|input| input.viewport().close_requested())
-        {
+        if !exiting && ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.voice.focus_eq_window(ctx);
-        } else {
-            close_to_tray(ctx, exiting, self.tray.available());
+            if self.tray.available() {
+                self.voice.close_eq_window(ctx);
+                // Drop the child viewport even if the root is already hidden at paint time.
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
         }
         self.tray.set_exit_enabled(!self.interaction_blocked());
         // Only cross-panel conditions; the soundboard panel adds its own.

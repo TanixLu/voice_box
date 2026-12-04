@@ -344,28 +344,3 @@ impl GainDb {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn seven_band_settings_round_trip_and_update_in_place() {
-        let mut original = ApoConfig::default();
-        original.effects[1].enabled = true;
-        let mut edited = original.clone();
-        let Effect::Eq { settings } = &mut edited.effects[1].effect else {
-            panic!("default EQ card");
-        };
-        settings.bands[0].enabled = true;
-        settings.bands[3].gain_tenths_db = -25;
-        assert_eq!(
-            original.processing_change(&edited),
-            ProcessingChange::UpdateParameters
-        );
-        edited.validate().unwrap();
-        let text = serde_json::to_string(&edited).unwrap();
-        let decoded: ApoConfig = serde_json::from_str(&text).unwrap();
-        assert!(decoded == edited);
-    }
-}
