@@ -19,36 +19,166 @@ const BAND_COLORS: [Color32; 7] = [
     Color32::from_rgb(197, 111, 171),
 ];
 
-pub(super) fn preset_name(settings: EqSettings) -> Text {
-    presets()
-        .into_iter()
-        .find_map(|(name, preset)| (settings == preset).then_some(name))
-        .unwrap_or(Text::EqCustom)
+const LOW_CUT: usize = 0;
+const LOW_SHELF: usize = 1;
+const LOW_MID: usize = 2;
+const MID: usize = 3;
+const HIGH_MID: usize = 4;
+const HIGH_SHELF: usize = 5;
+const HIGH_CUT: usize = 6;
+
+const PRESET_GROUPS: &[&[(Text, EqSettings)]] = &[
+    &[
+        (Text::EqFlat, EqSettings::FLAT),
+        (Text::EqLowCutOnly, eq_preset(&[(LOW_CUT, cut(80))])),
+    ],
+    &[
+        (
+            Text::EqClarity,
+            eq_preset(&[
+                (LOW_CUT, cut(80)),
+                (LOW_MID, band(320, -20, 100)),
+                (HIGH_MID, band(3_200, 25, 80)),
+            ]),
+        ),
+        (
+            Text::EqBroadcast,
+            eq_preset(&[
+                (LOW_CUT, cut(75)),
+                (LOW_SHELF, band(140, 25, 71)),
+                (LOW_MID, band(320, -25, 100)),
+                (HIGH_MID, band(3_200, 20, 85)),
+                (HIGH_SHELF, band(10_000, 25, 71)),
+            ]),
+        ),
+        (
+            Text::EqWarm,
+            eq_preset(&[
+                (LOW_CUT, cut(70)),
+                (LOW_SHELF, band(180, 30, 71)),
+                (HIGH_MID, band(3_500, -15, 90)),
+                (HIGH_SHELF, band(8_000, -20, 71)),
+            ]),
+        ),
+        (
+            Text::EqBright,
+            eq_preset(&[
+                (LOW_CUT, cut(80)),
+                (LOW_MID, band(260, -20, 90)),
+                (HIGH_MID, band(4_000, 20, 85)),
+                (HIGH_SHELF, band(8_500, 30, 71)),
+            ]),
+        ),
+    ],
+    &[
+        (
+            Text::EqReduceMuddiness,
+            eq_preset(&[(LOW_MID, band(320, -35, 85))]),
+        ),
+        (
+            Text::EqReduceProximity,
+            eq_preset(&[(LOW_CUT, cut(100)), (LOW_SHELF, band(180, -30, 71))]),
+        ),
+        (
+            Text::EqReduceSibilance,
+            eq_preset(&[(HIGH_MID, band(6_500, -40, 180))]),
+        ),
+        (
+            Text::EqReduceHarshness,
+            eq_preset(&[
+                (HIGH_MID, band(3_500, -30, 120)),
+                (HIGH_SHELF, band(8_000, -25, 71)),
+            ]),
+        ),
+    ],
+    &[
+        (
+            Text::EqRadio,
+            eq_preset(&[
+                (LOW_CUT, cut(350)),
+                (LOW_SHELF, band(450, -100, 71)),
+                (MID, band(1_400, 50, 110)),
+                (HIGH_SHELF, band(2_800, -100, 71)),
+                (HIGH_CUT, cut(3_400)),
+            ]),
+        ),
+        (
+            Text::EqHelmet,
+            eq_preset(&[
+                (LOW_CUT, cut(140)),
+                (LOW_MID, band(380, 60, 250)),
+                (MID, band(1_100, -80, 180)),
+                (HIGH_MID, band(2_200, 45, 350)),
+                (HIGH_SHELF, band(2_800, -100, 71)),
+                (HIGH_CUT, cut(3_500)),
+            ]),
+        ),
+        (
+            Text::EqMuffled,
+            eq_preset(&[
+                (LOW_MID, band(200, 40, 90)),
+                (HIGH_SHELF, band(500, -140, 71)),
+                (HIGH_CUT, cut(650)),
+            ]),
+        ),
+        (
+            Text::EqCinemaBass,
+            eq_preset(&[
+                (LOW_CUT, cut(55)),
+                (LOW_SHELF, band(135, 75, 85)),
+                (LOW_MID, band(380, -50, 100)),
+                (MID, band(1_200, -25, 90)),
+                (HIGH_SHELF, band(6_500, 45, 71)),
+            ]),
+        ),
+    ],
+];
+
+const fn cut(frequency_hz: u16) -> EqBand {
+    band(frequency_hz, 0, 71)
 }
 
-fn presets() -> [(Text, EqSettings); 4] {
-    let flat = EqSettings::FLAT;
-    let mut low_cut = flat;
-    low_cut.bands[0].enabled = true;
+const fn band(frequency_hz: u16, gain_tenths_db: i16, q_hundredths: u16) -> EqBand {
+    assert!(
+        frequency_hz >= *EqBand::FREQUENCY_RANGE.start()
+            && frequency_hz <= *EqBand::FREQUENCY_RANGE.end()
+    );
+    assert!(
+        gain_tenths_db >= *EqBand::GAIN_RANGE.start()
+            && gain_tenths_db <= *EqBand::GAIN_RANGE.end()
+    );
+    assert!(q_hundredths >= *EqBand::Q_RANGE.start() && q_hundredths <= *EqBand::Q_RANGE.end());
+    EqBand {
+        enabled: true,
+        frequency_hz,
+        gain_tenths_db,
+        q_hundredths,
+    }
+}
 
-    let mut clarity = low_cut;
-    clarity.bands[2].enabled = true;
-    clarity.bands[2].gain_tenths_db = -20;
-    clarity.bands[4].enabled = true;
-    clarity.bands[4].gain_tenths_db = 25;
-    clarity.bands[4].q_hundredths = 80;
+const fn eq_preset(overrides: &[(usize, EqBand)]) -> EqSettings {
+    let mut settings = EqSettings::FLAT;
+    let mut index = 0;
+    while index < overrides.len() {
+        let (slot, band) = overrides[index];
+        assert!(
+            !matches!(
+                EqBandKind::ALL[slot],
+                EqBandKind::LowCut | EqBandKind::HighCut
+            ) || (band.gain_tenths_db == 0 && band.q_hundredths == 71)
+        );
+        settings.bands[slot] = band;
+        index += 1;
+    }
+    settings
+}
 
-    let mut reduce_muddiness = flat;
-    reduce_muddiness.bands[2].enabled = true;
-    reduce_muddiness.bands[2].gain_tenths_db = -35;
-    reduce_muddiness.bands[2].q_hundredths = 85;
-
-    [
-        (Text::EqFlat, flat),
-        (Text::EqLowCutOnly, low_cut),
-        (Text::EqClarity, clarity),
-        (Text::EqReduceMuddiness, reduce_muddiness),
-    ]
+pub(super) fn preset_name(settings: EqSettings) -> Text {
+    PRESET_GROUPS
+        .iter()
+        .flat_map(|group| group.iter().copied())
+        .find_map(|(name, preset)| (settings == preset).then_some(name))
+        .unwrap_or(Text::EqCustom)
 }
 
 fn band_name(kind: EqBandKind) -> Text {
@@ -88,12 +218,23 @@ impl EqEditor {
         sample_rate: u32,
         spectrum: impl FnOnce(bool) -> Option<&'a [f32]>,
     ) -> bool {
+        let preset_popup_height = if ui.available_height().is_finite() {
+            (ui.available_height() - 48.0).clamp(160.0, 360.0)
+        } else {
+            320.0
+        };
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("preset")
+                .height(preset_popup_height)
                 .selected_text(preset_name(*settings).text())
                 .show_ui(ui, |ui| {
-                    for (name, preset) in presets() {
-                        ui.selectable_value(settings, preset, name.text());
+                    for (group_index, group) in PRESET_GROUPS.iter().enumerate() {
+                        if group_index > 0 {
+                            ui.separator();
+                        }
+                        for &(name, preset) in *group {
+                            ui.selectable_value(settings, preset, name.text());
+                        }
                     }
                 })
                 .response

@@ -198,7 +198,17 @@ catalog! {
     EqFlat => ("Flat", "平直");
     EqLowCutOnly => ("Low cut only (80 Hz)", "仅低切（80 Hz）");
     EqClarity => ("Voice clarity", "语音清晰");
+    EqBroadcast => ("Broadcast", "播客电台");
+    EqWarm => ("Warm voice", "温暖厚实");
+    EqBright => ("Bright & airy", "明亮通透");
     EqReduceMuddiness => ("Reduce muddiness", "减少浑浊");
+    EqReduceProximity => ("Reduce proximity", "减轻近讲效应");
+    EqReduceSibilance => ("Reduce sibilance", "抑制齿音");
+    EqReduceHarshness => ("Reduce harshness", "柔化刺耳");
+    EqRadio => ("Radio / phone", "对讲机 / 电话");
+    EqHelmet => ("Helmet / mask", "头盔 / 面罩");
+    EqMuffled => ("Muffled", "隔墙闷声");
+    EqCinemaBass => ("Cinema bass", "电影低音炮");
     EqCustom => ("Custom", "自定义");
     EqDisplayRange => ("Response display range", "频响显示范围");
     EqPostSpectrum => ("Post-EQ · dBFS (+3 dB/oct)", "均衡后 · dBFS（+3 dB/倍频程）");
